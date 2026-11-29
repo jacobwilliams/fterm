@@ -49,6 +49,7 @@ module fterm_screen
     type, public :: line_t
         type(cell_t), allocatable :: cells(:)
         logical :: wrapped = .false.               !! continues on the next line (auto-wrap)
+        logical :: full = .false.                  !! a character was written in the last column
     end type line_t
 
     !> What DECSC saves.
@@ -356,6 +357,16 @@ contains
             if (.not. lines(cl_start - 1)%wrapped) exit
             cl_start = cl_start - 1
         end do
+        ! a row filled to the last column just above it, ended by CR LF, is
+        ! one the shell also counts: zsh ends a prompt that fills the row
+        ! exactly with CR LF (rather than leave the cursor in the last column)
+        if (cl_start > 1) then
+            if (lines(cl_start - 1)%full) cl_start = cl_start - 1
+            do while (cl_start > 1)
+                if (.not. lines(cl_start - 1)%wrapped) exit
+                cl_start = cl_start - 1
+            end do
+        end if
         cl_end = row
         do while (cl_end < last)
             if (.not. lines(cl_end)%wrapped) exit
@@ -418,6 +429,7 @@ contains
                 n = min(nc, size(out(i)%cells))
                 lines(r)%cells(1:n) = out(i)%cells(1:n)
                 lines(r)%wrapped = out(i)%wrapped
+                lines(r)%full = out(i)%full
             end if
         end do
         row = out_row - top + 1
@@ -456,6 +468,7 @@ contains
             if (nlog > size(logical_lines)) call grow(logical_lines, nlog)
             if (nlog > size(kind)) kind = [kind, [(0, k = 1, size(logical_lines) - size(kind))]]
             logical_lines(nlog)%cells = line%cells
+            logical_lines(nlog)%full = line%full
             kind(nlog) = merge(2, 1, line%wrapped)
             if (has_cursor) then
                 cur_log = nlog
@@ -477,6 +490,7 @@ contains
             kind(nlog) = 0
             logical_lines(nlog)%cells = buf(1:m)
             logical_lines(nlog)%wrapped = .false.
+            logical_lines(nlog)%full = .false.
             deallocate(buf)
             allocate(buf(0))
         end subroutine close_line
@@ -496,6 +510,7 @@ contains
                     if (iand(cells(nc)%attr, ATTR_WIDE) /= 0) out(nout)%cells(nc) = cell_t()
                 end if
                 out(nout)%wrapped = kind(i) == 2
+                out(nout)%full = logical_lines(i)%full .and. m <= nc
                 if (i == cur_log) then
                     call place(nout, min(cur_cell, nc))
                     cur_pending = pending .and. cur_cell <= nc
@@ -567,6 +582,7 @@ contains
             allocate(out(nout)%cells(nc))
             out(nout)%cells = cell_t()
             out(nout)%wrapped = .false.
+            out(nout)%full = .false.
         end subroutine new_out
 
         subroutine grow(a, need)
@@ -578,6 +594,7 @@ contains
             do q = 1, size(a)
                 call move_alloc(a(q)%cells, b(q)%cells)
                 b(q)%wrapped = a(q)%wrapped
+                b(q)%full = a(q)%full
             end do
             call move_alloc(b, a)
         end subroutine grow
@@ -627,6 +644,7 @@ contains
                 ! a wide character cut in half at the right edge
                 if (iand(cells(nc)%attr, ATTR_WIDE) /= 0) cells(nc) = cell_t()
                 new(r)%wrapped = lines(src)%wrapped .and. nc >= size(lines(src)%cells)
+                new(r)%full = lines(src)%full .and. nc == size(lines(src)%cells)
             end if
             call move_alloc(cells, new(r)%cells)
         end do
@@ -870,6 +888,7 @@ contains
         if (.not. allocated(line%cells)) allocate(line%cells(self%cols))
         line%cells = blank_cell(self)
         line%wrapped = .false.
+        line%full = .false.
     end subroutine blank_line
 
     !> Before cells c1..c2 of a row change: blank the other halves of wide
@@ -897,7 +916,10 @@ contains
         if (a > b) return
         call split_wide(self, row, a, b)
         self%lines(row)%cells(a:b) = blank_cell(self)
-        if (b == self%cols) self%lines(row)%wrapped = .false.
+        if (b == self%cols) then
+            self%lines(row)%wrapped = .false.
+            self%lines(row)%full = .false.
+        end if
         ! the line before no longer continues here (a shell redrawing its
         ! prompt erases from column 1): reflowing must not join them
         if (a == 1 .and. row > 1) self%lines(row - 1)%wrapped = .false.
@@ -922,6 +944,7 @@ contains
         do r = top, bottom - k
             call move_alloc(self%lines(r + k)%cells, self%lines(r)%cells)
             self%lines(r)%wrapped = self%lines(r + k)%wrapped
+            self%lines(r)%full = self%lines(r + k)%full
         end do
         do r = 1, k
             call move_alloc(tmp(r)%cells, self%lines(bottom - k + r)%cells)
@@ -945,6 +968,7 @@ contains
         do r = bottom, top + k, -1
             call move_alloc(self%lines(r - k)%cells, self%lines(r)%cells)
             self%lines(r)%wrapped = self%lines(r - k)%wrapped
+            self%lines(r)%full = self%lines(r - k)%full
         end do
         do r = 1, k
             call move_alloc(tmp(r)%cells, self%lines(top + r - 1)%cells)
@@ -1143,6 +1167,7 @@ contains
         self%dirty(self%row) = .true.
 
         if (col + w > self%cols) then
+            self%lines(self%row)%full = .true.
             self%col = self%cols
             self%wrap_pending = self%autowrap
         else

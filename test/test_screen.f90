@@ -238,6 +238,17 @@ program test_screen
     call s%resize(3, 5)
     call check(s%row_text(1) == 'abc'//wide .and. s%row_text(2) == 'd', 'and joined again without the gap')
 
+    ! zsh ends a prompt that fills the row exactly with CR LF: that row is
+    ! counted with the cursor's line, so it keeps its row too
+    call s%init(4, 6, scrollback=100)
+    call s%feed('out'//CRLF//'$ abc '//CRLF//CSI//'K')
+    call s%resize(4, 4)
+    call check(s%row_text(1) == 'out' .and. s%row_text(2) == '$ ab' .and. s%row == 3, &
+               'a full row above the cursor is not reflowed')
+    call s%feed(achar(13)//CSI//'A'//CSI//'J'//'$ abc ')        ! zsh: up the one row it drew
+    call check(s%row_text(2) == '$ ab' .and. s%row_text(3) == 'c' .and. index(s%text(), '$ ab'//achar(10)//'$') == 0, &
+               'so the redraw leaves no copy')
+
     ! a shell redrawing its prompt from the wrong line (a resize race)
     ! erases the end of a wrapped line: it must not be joined to the prompt
     call s%init(3, 10, scrollback=100)

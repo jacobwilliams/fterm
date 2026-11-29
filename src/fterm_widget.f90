@@ -30,7 +30,13 @@ module fterm_widget
     integer, parameter :: BLINK_MS = 530
     integer, parameter :: EXIT_POLL_MS = 200
     integer, parameter :: MULTI_CLICK_MS = 400
-    integer, parameter :: RESIZE_SETTLE_MS = 100   !! the program learns the new size this long after the last resize
+    ! Resizing: the program (a shell) is told the size at once when a resize
+    ! starts, and the screen then keeps that size until the program's redraw
+    ! has arrived, so the redraw is drawn at the width it was made for.
+    ! Resizes meanwhile wait; the last one is passed on RESIZE_SETTLE_MS later.
+    integer, parameter :: RESIZE_SETTLE_MS = 30    !! quiet time that ends a burst of resizes
+    integer, parameter :: REDRAW_WAIT_MS = 100     !! longest wait for the program's redraw
+    integer, parameter :: REDRAW_QUIET_MS = 15     !! the redraw is complete after this long without output
 
     ! selection units
     integer, parameter :: SEL_CHAR = 0, SEL_WORD = 1, SEL_LINE = 2
@@ -44,7 +50,9 @@ module fterm_widget
         type(QSocketNotifier) :: sn
         type(QWinEventNotifier) :: wn
         logical :: have_sn = .false., have_wn = .false.
-        type(QTimer) :: blink_timer, exit_timer, resize_timer
+        type(QTimer) :: blink_timer, exit_timer, resize_timer, redraw_timer
+        logical :: awaiting_redraw = .false.       !! the program was told a size; its redraw is due
+        integer :: want_rows = 0, want_cols = 0    !! the size the widget has room for
         type(QScrollBar) :: bar                    !! the scrollback position, on the right
         logical :: bar_visible = .true.
         logical :: bar_updating = .false.          !! (set while fterm moves the bar itself)
@@ -175,6 +183,9 @@ contains
         st%resize_timer = QTimer(st%w)
         call st%resize_timer%setSingleShot(.true.)
         call st%resize_timer%timeout%connect(on_resize_settled, st)
+        st%redraw_timer = QTimer(st%w)
+        call st%redraw_timer%setSingleShot(.true.)
+        call st%redraw_timer%timeout%connect(on_redraw_done, st)
 
         call set_size_hints(st)
         t%QtfWidget = st%w
@@ -587,7 +598,10 @@ contains
     !> Read what the program wrote, and show it.
     subroutine read_output(st)
         type(term_state), intent(inout) :: st
-        if (st%session%pump()) call after_output(st)
+        if (st%session%pump()) then
+            call after_output(st)
+            if (st%awaiting_redraw) call st%redraw_timer%start(REDRAW_QUIET_MS)
+        end if
         if (st%session%pty%closed) then
             ! the output has ended: stop watching (the descriptor stays readable)
             if (st%have_sn) call st%sn%setEnabled(.false.)
@@ -675,34 +689,73 @@ contains
     ! ==================================================================
     ! size
 
+    !> The widget's size changed (or the font, or the scroll bar): size the screen to it.
     subroutine fit_to_widget(st)
         type(term_state), intent(inout) :: st
-        integer :: rows, cols
         integer :: bw
         bw = bar_width(st)
         call st%bar%setVisible(st%bar_visible)
         if (st%bar_visible) call st%bar%setGeometry(QRect(st%w%width() - bw, 0, bw, st%w%height()))
-        cols = max(2, (st%w%width() - bw - 2 * PAD) / st%cell_w)
-        rows = max(1, (st%w%height() - 2 * PAD) / st%cell_h)
-        if (rows /= st%session%screen%rows .or. cols /= st%session%screen%cols) then
-            st%has_sel = .false.               ! (reflowing moves the text between lines)
-            st%selecting = .false.
-        end if
-        ! the screen reflows now; the program is told when resizing stops
-        call st%session%resize(rows, cols, notify=.false.)
-        if (st%session%is_running()) call st%resize_timer%start(RESIZE_SETTLE_MS)
-        st%view_offset = min(st%view_offset, st%session%screen%sb_count)
-        call update_bar(st)
+        st%want_cols = max(2, (st%w%width() - bw - 2 * PAD) / st%cell_w)
+        st%want_rows = max(1, (st%w%height() - 2 * PAD) / st%cell_h)
+        if (st%awaiting_redraw) return         ! after the program's redraw (on_redraw_done)
+        call apply_size(st)
     end subroutine fit_to_widget
 
-    !> Resizing has stopped: tell the program the size.
+    !> Resize the screen to the wanted size, and tell the program: at once
+    !> after a quiet spell, else when the burst of resizes ends.
+    subroutine apply_size(st)
+        type(term_state), intent(inout) :: st
+        logical :: burst
+        associate (rows => st%want_rows, cols => st%want_cols)
+            if (rows /= st%session%screen%rows .or. cols /= st%session%screen%cols) then
+                st%has_sel = .false.           ! (reflowing moves the text between lines)
+                st%selecting = .false.
+                call st%session%resize(rows, cols, notify=.false.)
+                st%view_offset = min(st%view_offset, st%session%screen%sb_count)
+                call update_bar(st)
+            end if
+        end associate
+        if (.not. st%session%is_running()) return
+        burst = st%resize_timer%isActive()
+        call st%resize_timer%start(RESIZE_SETTLE_MS)
+        if (.not. burst) call tell_size(st)
+    end subroutine apply_size
+
+    !> Tell the program the screen's size, and wait for its redraw.
+    subroutine tell_size(st)
+        type(term_state), intent(inout) :: st
+        associate (ses => st%session)
+            if (ses%told_rows == ses%screen%rows .and. ses%told_cols == ses%screen%cols) return
+            call ses%notify_size()
+        end associate
+        st%awaiting_redraw = .true.
+        call st%redraw_timer%start(REDRAW_WAIT_MS)
+    end subroutine tell_size
+
+    !> A burst of resizes has ended: tell the program the final size.
     subroutine on_resize_settled(data)
         class(*), intent(inout), optional :: data
         select type (data)
         type is (term_state)
-            call data%session%notify_size()
+            if (.not. data%awaiting_redraw) call tell_size(data)
         end select
     end subroutine on_resize_settled
+
+    !> The program's redraw has arrived (or it did not redraw): resizes may go on.
+    subroutine on_redraw_done(data)
+        class(*), intent(inout), optional :: data
+        select type (data)
+        type is (term_state)
+            data%awaiting_redraw = .false.
+            if (data%want_rows /= data%session%screen%rows .or. data%want_cols /= data%session%screen%cols) then
+                call apply_size(data)
+                call data%w%update()
+            else if (.not. data%resize_timer%isActive()) then
+                call tell_size(data)           ! (a size that changed while waiting, then changed back)
+            end if
+        end select
+    end subroutine on_redraw_done
 
     subroutine on_resize(event, data)
         type(QResizeEvent), intent(in) :: event
