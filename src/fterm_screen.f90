@@ -276,10 +276,16 @@ contains
 
     !> Change the size. The main screen and the scrollback are reflowed:
     !> lines that auto-wrapped are joined and wrapped again at the new width,
-    !> the cursor stays on the same character, and the screen is filled from
-    !> the bottom, so lines that went to the scrollback when it shrank come
-    !> back when it grows. The alternate screen (full-screen programs, which
-    !> redraw themselves) is only cut or padded.
+    !> and the screen is filled from the bottom, so lines that went to the
+    !> scrollback when it shrank come back when it grows.
+    !>
+    !> The cursor's line is not reflowed: its rows are cut or padded and the
+    !> cursor keeps its row. Shells (zsh, bash's readline) redraw the line
+    !> they edit on SIGWINCH assuming it kept its rows -- they move up by the
+    !> rows they drew it on -- so a reflowed prompt would be drawn twice.
+    !>
+    !> The alternate screen (full-screen programs, which redraw themselves)
+    !> is only cut or padded.
     subroutine screen_resize(self, rows, cols)
         class(screen_t), intent(inout) :: self
         integer, intent(in) :: rows, cols
@@ -331,7 +337,8 @@ contains
         logical, intent(inout) :: pending
         type(line_t), allocatable :: logical_lines(:), out(:)
         type(cell_t), allocatable :: buf(:)
-        integer :: nlog, nout, last, r, i, k, n, cur_log, cur_cell, top, out_row, out_col
+        integer, allocatable :: kind(:)          !! 0: reflowed; 1, 2: a row of the cursor's line kept as it is (2: wrapped)
+        integer :: nlog, nout, last, r, i, k, n, cur_log, cur_cell, top, out_row, out_col, cl_start, cl_end
         logical :: cur_pending, placed, prev_wrapped
 
         ! ---- 1. the logical lines: scrollback, then the screen down to the
@@ -343,7 +350,19 @@ contains
                 exit
             end if
         end do
-        allocate(logical_lines(self%sb_count + last + 1))
+        ! the rows of the cursor's line
+        cl_start = row
+        do while (cl_start > 1)
+            if (.not. lines(cl_start - 1)%wrapped) exit
+            cl_start = cl_start - 1
+        end do
+        cl_end = row
+        do while (cl_end < last)
+            if (.not. lines(cl_end)%wrapped) exit
+            cl_end = cl_end + 1
+        end do
+        allocate(logical_lines(self%sb_count + last + 1), kind(self%sb_count + last + 1))
+        kind = 0
         allocate(buf(0))
         nlog = 0
         cur_log = 0
@@ -354,7 +373,14 @@ contains
                 k = sb_slot(self, i)
                 call append(self%sb(k), .false.)
             else
-                call append(lines(i - self%sb_count), i - self%sb_count == row)
+                r = i - self%sb_count
+                if (r >= cl_start .and. r <= cl_end) then
+                    if (size(buf) > 0) call close_line()   ! what came before ends here
+                    prev_wrapped = .false.
+                    call add_kept(lines(r), r == row)
+                else
+                    call append(lines(r), .false.)
+                end if
             end if
         end do
         if (size(buf) > 0 .or. nlog == 0) call close_line()
@@ -422,6 +448,21 @@ contains
             if (.not. line%wrapped) call close_line()
         end subroutine append
 
+        !> A row of the cursor's line, kept as it is.
+        subroutine add_kept(line, has_cursor)
+            type(line_t), intent(in) :: line
+            logical, intent(in) :: has_cursor
+            nlog = nlog + 1
+            if (nlog > size(logical_lines)) call grow(logical_lines, nlog)
+            if (nlog > size(kind)) kind = [kind, [(0, k = 1, size(logical_lines) - size(kind))]]
+            logical_lines(nlog)%cells = line%cells
+            kind(nlog) = merge(2, 1, line%wrapped)
+            if (has_cursor) then
+                cur_log = nlog
+                cur_cell = col
+            end if
+        end subroutine add_kept
+
         !> The logical line in buf is complete: trim its trailing blanks.
         subroutine close_line()
             integer :: m
@@ -432,6 +473,8 @@ contains
             end do
             nlog = nlog + 1
             if (nlog > size(logical_lines)) call grow(logical_lines, nlog)
+            if (nlog > size(kind)) kind = [kind, [(0, k = 1, size(logical_lines) - size(kind))]]
+            kind(nlog) = 0
             logical_lines(nlog)%cells = buf(1:m)
             logical_lines(nlog)%wrapped = .false.
             deallocate(buf)
@@ -445,6 +488,20 @@ contains
             integer :: m, j, c, w, target
             cells = logical_lines(i)%cells
             m = size(cells)
+            if (kind(i) > 0) then                   ! a row of the cursor's line: cut or padded
+                call new_out()
+                n = min(nc, m)
+                out(nout)%cells(1:n) = cells(1:n)
+                if (m > nc) then
+                    if (iand(cells(nc)%attr, ATTR_WIDE) /= 0) out(nout)%cells(nc) = cell_t()
+                end if
+                out(nout)%wrapped = kind(i) == 2
+                if (i == cur_log) then
+                    call place(nout, min(cur_cell, nc))
+                    cur_pending = pending .and. cur_cell <= nc
+                end if
+                return
+            end if
             target = 0
             if (i == cur_log) then
                 target = cur_cell
