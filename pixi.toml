@@ -12,7 +12,7 @@ deps = "fpm build --list"   # fetch the fpm dependencies (qt-fortran)
 build = { cmd = "python build/dependencies/qt-fortran/tools/fpm_qt.py build", depends-on = ["deps"] }
 test = { cmd = "python build/dependencies/qt-fortran/tools/fpm_qt.py test", env = { QT_QPA_PLATFORM = "offscreen" }, depends-on = ["deps"] }
 # the example runs the optimized build (fpm builds it first if it is out of date)
-example = { cmd = "python build/dependencies/qt-fortran/tools/fpm_qt.py run --profile release --example terminal", depends-on = ["deps"] }
+example = { cmd = "python build/dependencies/qt-fortran/tools/fpm_qt.py run --profile release --example terminal --", depends-on = ["deps"] }
 gen-width-table = "python tools/gen_width_table.py"
 
 [dependencies]
@@ -38,3 +38,6 @@ gxx = ">=16.2.0,<16.3"
 # windows: conda-forge Qt is MSVC-built, so qt-fortran's shim is built with clang++ (MSVC target)
 [target.win.dependencies]
 clangxx = "*"
+
+[target.osx-arm64.dependencies]
+htop = ">=3.5.3,<4"
