@@ -30,6 +30,7 @@ module fterm_widget
     integer, parameter :: BLINK_MS = 530
     integer, parameter :: EXIT_POLL_MS = 200
     integer, parameter :: MULTI_CLICK_MS = 400
+    integer, parameter :: RESIZE_SETTLE_MS = 100   !! the program learns the new size this long after the last resize
 
     ! selection units
     integer, parameter :: SEL_CHAR = 0, SEL_WORD = 1, SEL_LINE = 2
@@ -43,7 +44,7 @@ module fterm_widget
         type(QSocketNotifier) :: sn
         type(QWinEventNotifier) :: wn
         logical :: have_sn = .false., have_wn = .false.
-        type(QTimer) :: blink_timer, exit_timer
+        type(QTimer) :: blink_timer, exit_timer, resize_timer
         type(QScrollBar) :: bar                    !! the scrollback position, on the right
         logical :: bar_visible = .true.
         logical :: bar_updating = .false.          !! (set while fterm moves the bar itself)
@@ -171,6 +172,9 @@ contains
         call st%blink_timer%timeout%connect(on_blink, st)
         st%exit_timer = QTimer(st%w)
         call st%exit_timer%timeout%connect(on_exit_poll, st)
+        st%resize_timer = QTimer(st%w)
+        call st%resize_timer%setSingleShot(.true.)
+        call st%resize_timer%timeout%connect(on_resize_settled, st)
 
         call set_size_hints(st)
         t%QtfWidget = st%w
@@ -680,10 +684,25 @@ contains
         if (st%bar_visible) call st%bar%setGeometry(QRect(st%w%width() - bw, 0, bw, st%w%height()))
         cols = max(2, (st%w%width() - bw - 2 * PAD) / st%cell_w)
         rows = max(1, (st%w%height() - 2 * PAD) / st%cell_h)
-        call st%session%resize(rows, cols)
+        if (rows /= st%session%screen%rows .or. cols /= st%session%screen%cols) then
+            st%has_sel = .false.               ! (reflowing moves the text between lines)
+            st%selecting = .false.
+        end if
+        ! the screen reflows now; the program is told when resizing stops
+        call st%session%resize(rows, cols, notify=.false.)
+        if (st%session%is_running()) call st%resize_timer%start(RESIZE_SETTLE_MS)
         st%view_offset = min(st%view_offset, st%session%screen%sb_count)
         call update_bar(st)
     end subroutine fit_to_widget
+
+    !> Resizing has stopped: tell the program the size.
+    subroutine on_resize_settled(data)
+        class(*), intent(inout), optional :: data
+        select type (data)
+        type is (term_state)
+            call data%session%notify_size()
+        end select
+    end subroutine on_resize_settled
 
     subroutine on_resize(event, data)
         type(QResizeEvent), intent(in) :: event

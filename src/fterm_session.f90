@@ -20,6 +20,7 @@ module fterm_session
         logical :: started = .false.
         logical :: finished = .false.     !! the program exited (and its output was read)
         integer :: exit_status = 0
+        integer :: told_rows = -1, told_cols = -1   !! the size the program was last given
     contains
         procedure :: init => session_init
         procedure :: start => session_start
@@ -27,6 +28,7 @@ module fterm_session
         procedure :: pump => session_pump
         procedure :: send => session_send
         procedure :: resize => session_resize
+        procedure :: notify_size => session_notify_size
         procedure :: check_exit => session_check_exit
         procedure :: is_running => session_is_running
         procedure :: close => session_close
@@ -58,6 +60,8 @@ contains
         call self%pty%spawn(program, args, cwd, env, self%screen%rows, self%screen%cols, st, errmsg)
         if (present(stat)) stat = st
         self%started = st == 0
+        self%told_rows = self%screen%rows
+        self%told_cols = self%screen%cols
         self%finished = .false.
         self%exit_status = 0
     end subroutine session_start
@@ -102,14 +106,30 @@ contains
         if (self%pty%is_open() .and. .not. self%finished) n = self%pty%write(bytes)
     end subroutine session_send
 
-    !> Resize the screen and the terminal.
-    subroutine session_resize(self, rows, cols)
+    !> Resize the screen and (unless `notify` is false) tell the program.
+    !> While a window is being dragged, resize with notify=.false. and call
+    !> `notify_size` once it settles: the program (a shell redrawing its
+    !> prompt) then redraws once, for the size the screen really has.
+    subroutine session_resize(self, rows, cols, notify)
         class(session_t), intent(inout) :: self
         integer, intent(in) :: rows, cols
-        if (rows == self%screen%rows .and. cols == self%screen%cols) return
-        call self%screen%resize(rows, cols)
-        if (self%pty%is_open()) call self%pty%resize(self%screen%rows, self%screen%cols)
+        logical, intent(in), optional :: notify
+        logical :: tell
+        tell = .true.
+        if (present(notify)) tell = notify
+        if (rows /= self%screen%rows .or. cols /= self%screen%cols) call self%screen%resize(rows, cols)
+        if (tell) call self%notify_size()
     end subroutine session_resize
+
+    !> Tell the program the screen's size (if it has changed since it was last told).
+    subroutine session_notify_size(self)
+        class(session_t), intent(inout) :: self
+        if (.not. self%pty%is_open()) return
+        if (self%told_rows == self%screen%rows .and. self%told_cols == self%screen%cols) return
+        call self%pty%resize(self%screen%rows, self%screen%cols)
+        self%told_rows = self%screen%rows
+        self%told_cols = self%screen%cols
+    end subroutine session_notify_size
 
     !> True when the program has just been found to have exited (once): its
     !> remaining output has been read, and `exit_status` is set.

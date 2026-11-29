@@ -183,9 +183,63 @@ program test_screen
                'shrink: the cursor line stays visible')
     call check(s%history_count() == 2, 'shrink: lines go to the scrollback')
     call s%resize(6, 12)
-    call check(s%rows == 6 .and. s%cols == 12 .and. s%row_text(3) == '5', 'grow')
+    call check(s%rows == 6 .and. s%cols == 12 .and. s%row_text(1) == '1' .and. s%row_text(5) == '5', &
+               'grow: lines come back from the scrollback')
+    call check(s%history_count() == 0 .and. s%row == 5 .and. s%col == 2, 'grow: cursor on the same character')
     call s%feed(CSI//'6;12HZ')
     call check(s%lines(6)%cells(12)%ch == iachar('Z'), 'new size used')
+
+    ! ---- reflow
+    call s%init(4, 10, scrollback=100)
+    call s%feed('abcdefghijklmno')                 ! wraps after j
+    call check(s%row_text(2) == 'klmno' .and. s%lines(1)%wrapped, 'wrapped line')
+    call s%resize(4, 20)
+    call check(s%row_text(1) == 'abcdefghijklmno' .and. s%row_text(2) == '', 'wider: the line is joined')
+    call check(s%row == 1 .and. s%col == 16, 'wider: the cursor follows')
+    call s%resize(4, 5)
+    call check(s%row_text(1) == 'abcde' .and. s%row_text(2) == 'fghij' .and. s%row_text(3) == 'klmno', &
+               'narrower: wrapped again')
+    call check(s%row == 3 .and. s%col == 5 .and. s%wrap_pending, 'narrower: pending wrap after the last cell')
+    call s%feed('X')
+    call check(s%row_text(4) == 'X', 'typing continues on the next line')
+    call s%resize(4, 3)                            ! 6 lines on 4 rows: 2 to the scrollback
+    call check(s%history_count() == 2 .and. s%row_text(1) == 'ghi' .and. s%row_text(4) == 'X', &
+               'narrower still: the top goes to the scrollback')
+    call s%resize(4, 30)
+    call check(s%history_count() == 0 .and. s%row_text(1) == 'abcdefghijklmnoX' .and. s%col == 17, &
+               'wide again: all back on one line')
+
+    call s%init(3, 10, scrollback=100)
+    call s%feed('$ ls'//CRLF//'a  b'//CRLF//'$ ')
+    call s%resize(3, 6)
+    call check(s%row_text(1) == '$ ls' .and. s%row_text(2) == 'a  b' .and. s%row_text(3) == '$' .and. &
+               s%row == 3 .and. s%col == 3, 'short lines are not joined; the cursor after a blank stays')
+    call s%resize(2, 6)
+    call s%resize(3, 6)
+    call check(s%row_text(1) == '$ ls' .and. s%history_count() == 0, 'shrink then grow: nothing lost')
+
+    call s%init(3, 5, scrollback=100)
+    call s%feed('abc'//wide//'d')                  ! the wide character fits: abc + 2 cells
+    call s%resize(3, 4)
+    call check(s%row_text(1) == 'abc' .and. index(s%row_text(2), wide) == 1, 'a wide character is not split')
+    call s%resize(3, 5)
+    call check(s%row_text(1) == 'abc'//wide .and. s%row_text(2) == 'd', 'and joined again without the gap')
+
+    ! a shell redrawing its prompt from the wrong line (a resize race)
+    ! erases the end of a wrapped line: it must not be joined to the prompt
+    call s%init(3, 10, scrollback=100)
+    call s%feed('0123456789abc'//CRLF//'$ ')       ! a wrapped line, then the prompt
+    call s%feed(CSI//'A'//achar(13)//CSI//'J'//'$ ')  ! up one too many, erase, redraw
+    call check(.not. s%lines(1)%wrapped, 'erasing from column 1 ends the wrap of the line before')
+    call s%resize(3, 20)
+    call check(s%row_text(1) == '0123456789' .and. s%row_text(2) == '$', 'so reflow does not join it to the prompt')
+
+    call s%init(3, 10, scrollback=100)
+    call s%feed('main'//CSI//'?1049h'//'alt')
+    call s%resize(3, 2)
+    call s%feed(CSI//'?1049l')
+    call check(s%row_text(1) == 'ma' .and. s%row_text(2) == 'in' .and. s%row == 2 .and. s%col == 2 .and. &
+               s%wrap_pending, 'the main screen reflows behind the alternate screen')
 
     ! ---- RIS
     call s%init(3, 10)

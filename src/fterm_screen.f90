@@ -274,21 +274,36 @@ contains
     ! ==================================================================
     ! size
 
-    !> Change the size. Lines are cut or padded on the right (no reflow);
-    !> when rows are removed and the cursor would fall off, the top lines go
-    !> to the scrollback, so the cursor's line stays visible.
+    !> Change the size. The main screen and the scrollback are reflowed:
+    !> lines that auto-wrapped are joined and wrapped again at the new width,
+    !> the cursor stays on the same character, and the screen is filled from
+    !> the bottom, so lines that went to the scrollback when it shrank come
+    !> back when it grows. The alternate screen (full-screen programs, which
+    !> redraw themselves) is only cut or padded.
     subroutine screen_resize(self, rows, cols)
         class(screen_t), intent(inout) :: self
         integer, intent(in) :: rows, cols
         integer :: nr, nc, shift, c
         logical, allocatable :: tabs(:)
+        type(line_t), allocatable :: main(:)
         nr = max(1, rows)
         nc = max(1, cols)
         if (nr == self%rows .and. nc == self%cols) return
-        shift = max(0, self%row - nr)
-        call resize_lines(self, self%lines, nr, nc, shift, .not. self%alt)
-        call resize_lines(self, self%other, nr, nc, 0, .false.)
-        self%row = self%row - shift
+        if (self%alt) then
+            ! the main screen is in `other`, its cursor saved by mode 1049
+            call move_alloc(self%other, main)
+            call reflow(self, main, nr, nc, self%saved(0)%row, self%saved(0)%col, self%saved(0)%wrap_pending)
+            call move_alloc(main, self%other)
+            shift = max(0, self%row - nr)
+            call resize_lines(self, self%lines, nr, nc, shift, .false.)
+            self%row = self%row - shift
+            self%wrap_pending = .false.
+        else
+            call move_alloc(self%lines, main)
+            call reflow(self, main, nr, nc, self%row, self%col, self%wrap_pending)
+            call move_alloc(main, self%lines)
+            call resize_lines(self, self%other, nr, nc, 0, .false.)
+        end if
         self%rows = nr
         allocate(tabs(nc))
         tabs = [(mod(c - 1, 8) == 0 .and. c > 1, c = 1, nc)]
@@ -298,14 +313,240 @@ contains
         self%top = 1
         self%bottom = nr
         self%row = min(max(self%row, 1), nr)
-        self%col = min(self%col, nc)
-        self%wrap_pending = .false.
+        self%col = min(max(self%col, 1), nc)
         self%saved%row = min(self%saved%row, nr)
         self%saved%col = min(self%saved%col, nc)
         deallocate(self%dirty)
         allocate(self%dirty(nr))
         self%dirty = .true.
     end subroutine screen_resize
+
+    !> Reflow the scrollback and the main screen `lines` to nr x nc, moving
+    !> the cursor (row, col, pending) with its character.
+    subroutine reflow(self, lines, nr, nc, row, col, pending)
+        type(screen_t), intent(inout) :: self
+        type(line_t), allocatable, intent(inout) :: lines(:)
+        integer, intent(in) :: nr, nc
+        integer, intent(inout) :: row, col
+        logical, intent(inout) :: pending
+        type(line_t), allocatable :: logical_lines(:), out(:)
+        type(cell_t), allocatable :: buf(:)
+        integer :: nlog, nout, last, r, i, k, n, cur_log, cur_cell, top, out_row, out_col
+        logical :: cur_pending, placed, prev_wrapped
+
+        ! ---- 1. the logical lines: scrollback, then the screen down to the
+        ! cursor or the last row with text, whichever is lower
+        last = min(row, size(lines))
+        do r = size(lines), row + 1, -1
+            if (.not. all(is_blank_cell(lines(r)%cells)) .or. lines(r)%wrapped) then
+                last = r
+                exit
+            end if
+        end do
+        allocate(logical_lines(self%sb_count + last + 1))
+        allocate(buf(0))
+        nlog = 0
+        cur_log = 0
+        cur_cell = 0
+        prev_wrapped = .false.
+        do i = 1, self%sb_count + last
+            if (i <= self%sb_count) then
+                k = sb_slot(self, i)
+                call append(self%sb(k), .false.)
+            else
+                call append(lines(i - self%sb_count), i - self%sb_count == row)
+            end if
+        end do
+        if (size(buf) > 0 .or. nlog == 0) call close_line()
+
+        ! ---- 2. wrap them again at nc columns
+        allocate(out(max(16, nlog + 16)))
+        nout = 0
+        out_row = 0
+        out_col = 1
+        cur_pending = .false.
+        do i = 1, nlog
+            call split(i)
+        end do
+        if (out_row == 0) then              ! (no cursor line: keep it at the bottom)
+            out_row = nout
+            out_col = 1
+        end if
+
+        ! ---- 3. the last nr lines are the screen (keeping the cursor's line
+        ! on it), the ones before go to the scrollback
+        top = max(1, nout - nr + 1)
+        if (out_row < top) top = out_row
+        call clear_scrollback_keep_ids(self)
+        do i = 1, top - 1
+            call push_line(self, out(i))
+        end do
+        if (allocated(lines)) deallocate(lines)
+        allocate(lines(nr))
+        do r = 1, nr
+            allocate(lines(r)%cells(nc))
+            lines(r)%cells = cell_t()
+            lines(r)%wrapped = .false.
+            i = top + r - 1
+            if (i <= nout) then
+                n = min(nc, size(out(i)%cells))
+                lines(r)%cells(1:n) = out(i)%cells(1:n)
+                lines(r)%wrapped = out(i)%wrapped
+            end if
+        end do
+        row = out_row - top + 1
+        col = out_col
+        pending = cur_pending
+
+    contains
+
+        !> Add a physical line to the logical line being built.
+        subroutine append(line, has_cursor)
+            type(line_t), intent(in) :: line
+            logical, intent(in) :: has_cursor
+            integer :: m
+            m = 0
+            if (allocated(line%cells)) m = size(line%cells)
+            ! a wide character that did not fit left a blank at the end of the
+            ! line before: that blank is not part of the text
+            if (prev_wrapped .and. m > 0 .and. size(buf) > 0) then
+                if (iand(line%cells(1)%attr, ATTR_WIDE) /= 0 .and. is_blank_cell(buf(size(buf)))) &
+                    buf = buf(1:size(buf) - 1)
+            end if
+            if (has_cursor) then
+                cur_log = nlog + 1
+                cur_cell = size(buf) + col
+            end if
+            if (m > 0) buf = [buf, line%cells(1:m)]
+            prev_wrapped = line%wrapped
+            if (.not. line%wrapped) call close_line()
+        end subroutine append
+
+        !> The logical line in buf is complete: trim its trailing blanks.
+        subroutine close_line()
+            integer :: m
+            m = size(buf)
+            do while (m > 0)
+                if (.not. is_blank_cell(buf(m))) exit
+                m = m - 1
+            end do
+            nlog = nlog + 1
+            if (nlog > size(logical_lines)) call grow(logical_lines, nlog)
+            logical_lines(nlog)%cells = buf(1:m)
+            logical_lines(nlog)%wrapped = .false.
+            deallocate(buf)
+            allocate(buf(0))
+        end subroutine close_line
+
+        !> Wrap logical line i into lines of nc cells.
+        subroutine split(i)
+            integer, intent(in) :: i
+            type(cell_t), allocatable :: cells(:)
+            integer :: m, j, c, w, target
+            cells = logical_lines(i)%cells
+            m = size(cells)
+            target = 0
+            if (i == cur_log) then
+                target = cur_cell
+                if (m < target - 1) then           ! the cursor is past the text: keep its column
+                    cells = [cells, [(cell_t(), j = 1, target - 1 - m)]]
+                    m = size(cells)
+                end if
+            end if
+            call new_out()
+            c = 0
+            placed = .false.
+            j = 1
+            do while (j <= m)
+                w = 1
+                if (iand(cells(j)%attr, ATTR_WIDE) /= 0 .and. j < m) then
+                    if (iand(cells(j + 1)%attr, ATTR_WIDE_CONT) /= 0) w = 2
+                end if
+                if (iand(cells(j)%attr, ATTR_WIDE_CONT) /= 0) then
+                    j = j + 1                       ! (an orphan half)
+                    cycle
+                end if
+                if (w == 2 .and. nc < 2) then        ! cannot be shown: a blank
+                    w = 1
+                    cells(j) = cell_t()
+                end if
+                if (c + w > nc) then
+                    out(nout)%wrapped = .true.
+                    call new_out()
+                    c = 0
+                end if
+                if (target >= j .and. target < j + w) call place(nout, c + 1 + (target - j))
+                out(nout)%cells(c + 1:c + w) = cells(j:j + w - 1)
+                c = c + w
+                j = j + w
+            end do
+            if (target > m) then                    ! the cursor just after the text
+                if (c >= nc) then
+                    call place(nout, nc)
+                    cur_pending = .true.
+                else
+                    call place(nout, c + 1)
+                end if
+            else if (target > 0 .and. pending .and. placed) then
+                ! the cursor was on the last character with a wrap pending
+                if (out_col >= nc) then
+                    cur_pending = .true.
+                else
+                    out_col = out_col + 1
+                end if
+            end if
+        end subroutine split
+
+        subroutine place(r, c)
+            integer, intent(in) :: r, c
+            out_row = r
+            out_col = c
+            placed = .true.
+        end subroutine place
+
+        subroutine new_out()
+            nout = nout + 1
+            if (nout > size(out)) call grow(out, nout)
+            allocate(out(nout)%cells(nc))
+            out(nout)%cells = cell_t()
+            out(nout)%wrapped = .false.
+        end subroutine new_out
+
+        subroutine grow(a, need)
+            type(line_t), allocatable, intent(inout) :: a(:)
+            integer, intent(in) :: need
+            type(line_t), allocatable :: b(:)
+            integer :: q
+            allocate(b(max(2 * size(a), need)))
+            do q = 1, size(a)
+                call move_alloc(a(q)%cells, b(q)%cells)
+                b(q)%wrapped = a(q)%wrapped
+            end do
+            call move_alloc(b, a)
+        end subroutine grow
+
+    end subroutine reflow
+
+    !> Empty the scrollback ring for refilling. Line ids move on by the lines
+    !> removed, as for clear_scrollback.
+    subroutine clear_scrollback_keep_ids(self)
+        type(screen_t), intent(inout) :: self
+        integer :: i
+        do i = 1, size(self%sb)
+            if (allocated(self%sb(i)%cells)) deallocate(self%sb(i)%cells)
+        end do
+        self%sb_dropped = self%sb_dropped + self%sb_count
+        self%sb_first = 1
+        self%sb_count = 0
+    end subroutine clear_scrollback_keep_ids
+
+    !> push_scrollback without counting the line as newly pushed (reflow).
+    subroutine push_line(self, line)
+        type(screen_t), intent(inout) :: self
+        type(line_t), intent(in) :: line
+        call push_scrollback(self, line)
+        self%sb_pushed = self%sb_pushed - 1
+    end subroutine push_line
 
     subroutine resize_lines(self, lines, nr, nc, shift, save)
         type(screen_t), intent(inout) :: self
@@ -413,7 +654,7 @@ contains
             self%sb_dropped = self%sb_dropped + 1
         end if
         n = size(line%cells)
-        do while (n > 0)
+        do while (n > 0 .and. .not. line%wrapped)   ! (a wrapped line's blanks are text)
             if (.not. is_blank_cell(line%cells(n))) exit
             n = n - 1
         end do
@@ -600,6 +841,9 @@ contains
         call split_wide(self, row, a, b)
         self%lines(row)%cells(a:b) = blank_cell(self)
         if (b == self%cols) self%lines(row)%wrapped = .false.
+        ! the line before no longer continues here (a shell redrawing its
+        ! prompt erases from column 1): reflowing must not join them
+        if (a == 1 .and. row > 1) self%lines(row - 1)%wrapped = .false.
         self%dirty(row) = .true.
     end subroutine erase_cells
 
