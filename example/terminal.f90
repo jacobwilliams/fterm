@@ -3,11 +3,11 @@
 !> title becomes the window title; the window closes when the shell exits.
 !>
 !>     pixi run example
-!>     (or: python build/dependencies/qt-fortran/tools/fpm_qt.py run --example terminal)
+!>     (or: python build/dependencies/qt-fortran/tools/fpm_qt.py run --profile release --example terminal)
 !>
 !> Arguments, if any, are the program to run and its arguments:
 !>
-!>     python build/dependencies/qt-fortran/tools/fpm_qt.py run --example terminal -- htop
+!>     python build/dependencies/qt-fortran/tools/fpm_qt.py run --profile release --example terminal -- htop
 !>
 !> Shortcuts (Cmd on macOS, Ctrl+Shift elsewhere, so that Ctrl keys reach the
 !> shell): copy C, paste V, select all A, clear K, bigger/smaller text = and -,

@@ -15,14 +15,14 @@ See [PLAN.md](PLAN.md) for the design.
 ```sh
 pixi run build      # the library (and qt-fortran)
 pixi run test       # the tests (headless: QT_QPA_PLATFORM=offscreen)
-pixi run example    # a terminal window running your shell
+pixi run example    # a terminal window running your shell (optimized build)
 ```
 
 The tasks run qt-fortran's `tools/fpm_qt.py`, which supplies the C++ and Qt
 settings fpm needs. To run another program in the example:
 
 ```sh
-python build/dependencies/qt-fortran/tools/fpm_qt.py run --example terminal -- htop
+python build/dependencies/qt-fortran/tools/fpm_qt.py run --profile release --example terminal -- htop
 ```
 
 ## Use

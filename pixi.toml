@@ -11,7 +11,8 @@ version = "0.1.0"
 deps = "fpm build --list"   # fetch the fpm dependencies (qt-fortran)
 build = { cmd = "python build/dependencies/qt-fortran/tools/fpm_qt.py build", depends-on = ["deps"] }
 test = { cmd = "python build/dependencies/qt-fortran/tools/fpm_qt.py test", env = { QT_QPA_PLATFORM = "offscreen" }, depends-on = ["deps"] }
-example = { cmd = "python build/dependencies/qt-fortran/tools/fpm_qt.py run --example terminal", depends-on = ["deps"] }
+# the example runs the optimized build (fpm builds it first if it is out of date)
+example = { cmd = "python build/dependencies/qt-fortran/tools/fpm_qt.py run --profile release --example terminal", depends-on = ["deps"] }
 gen-width-table = "python tools/gen_width_table.py"
 
 [dependencies]
