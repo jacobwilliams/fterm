@@ -27,6 +27,18 @@ source-dir = "src"
 [install]
 library = true
 
-# forkpty is in libutil on Linux (in libSystem on macOS)
+# Per operating system (the "os" feature, applied to every build through the
+# default profile; fpm 0.14 does not apply compiler settings given directly
+# as default.<os>.*):
+# - FTERM_LINUX / FTERM_MACOS / FTERM_WINDOWS select the platform code and
+#   constants in src/fterm_pty.F90 (gfortran's preprocessor defines no
+#   platform macros of its own);
+# - forkpty is in libutil on Linux (in libSystem on macOS).
 [features]
-default.linux.link-time-flags = "-lutil"
+os.linux.preprocess.cpp.macros = ["FTERM_LINUX"]
+os.linux.link-time-flags = "-lutil"
+os.macos.preprocess.cpp.macros = ["FTERM_MACOS"]
+os.windows.preprocess.cpp.macros = ["FTERM_WINDOWS"]
+
+[profiles]
+default = ["os"]

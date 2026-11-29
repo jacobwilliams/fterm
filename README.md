@@ -49,5 +49,25 @@ It also has `feed` (show output without a program), `copy`, `paste`,
 The emulator and the pseudo-terminal don't use Qt: `screen_t` and `session_t`
 work without a GUI.
 
-The only C is `fterm_pty_c.c`: the platform calls (`forkpty`, `ioctl`,
-`waitpid`, ConPTY) that standard Fortran cannot make.
+## Platforms
+
+The pseudo-terminal (`src/fterm_pty.F90`) calls the operating system directly
+from Fortran: `forkpty`, `execvp`, `waitpid` and friends on Linux and macOS,
+ConPTY on Windows 10 1809+. The only C is `src/fterm_pty_c.c`, three one-line
+wrappers: `ioctl` and `fcntl` are variadic, which Fortran cannot call (on Apple
+Silicon a fixed-argument declaration silently passes garbage), and `errno` is
+a macro.
+
+Fortran cannot read C headers, so the constants these calls need (such as
+`TIOCSWINSZ`, `O_NONBLOCK`, `EAGAIN`) are written out in `fterm_pty.F90`, with a
+table of their values on each platform. They are part of each system's binary
+interface and do not change, but they differ between systems: Linux on x86_64
+and aarch64 and macOS are covered. **Porting to another system or CPU (the
+BSDs, Linux on PowerPC or MIPS, ...) means checking these values against its
+headers** and running `test_pty`, which checks the size a program sees and
+non-blocking reads.
+
+fpm selects the platform code with a preprocessor macro (`FTERM_LINUX`,
+`FTERM_MACOS`, `FTERM_WINDOWS`) defined by the `os` feature in `fpm.toml`.
+
+The Windows code compiles, but has not been run yet.

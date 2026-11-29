@@ -12,6 +12,8 @@ program test_pty
     type(session_t) :: ses
     character(len=:), allocatable :: out
     integer :: stat
+    character(len=256) :: term_before = '', term_after = ''
+    logical :: term_set
     logical :: done
 
     if (platform() == PLATFORM_WINDOWS) then
@@ -49,6 +51,17 @@ program test_pty
     call check(index(out, achar(10)//'/'//achar(13)) > 0 .or. index(out, achar(10)//'/'//achar(10)) > 0, 'cwd')
     call check(index(out, 'X=42') > 0, 'environment')
     call p%close()
+
+    ! ---- the parent's environment is restored after the child is started
+    call get_environment_variable('TERM', term_before, status=stat)
+    term_set = stat == 0
+    call p%spawn('sh', [character(len=40) :: '-c', 'echo "T=$TERM U=${FTERM_GONE-unset}"'], &
+                 env=[character(len=16) :: 'FTERM_GONE'])
+    out = read_all(p, 10.0)
+    call check(index(out, 'T=xterm-256color U=unset') > 0, 'the child: TERM set, a variable removed')
+    call p%close()
+    call get_environment_variable('TERM', term_after, status=stat)
+    call check((stat == 0 .eqv. term_set) .and. term_after == term_before, 'the parent: TERM restored')
 
     ! ---- kill
     call p%spawn('sh', [character(len=16) :: '-c', 'sleep 30'])
