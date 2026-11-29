@@ -58,7 +58,8 @@ program test_widget
     type(log_t), target :: log
     type(QColor) :: c
     type(QKeyEvent) :: ev
-    integer :: cw, ch, stat, bw, i
+    integer :: cw, ch, stat, bw, i, rp, ra, n, total
+    type(QWheelEvent) :: wev
     type(QScrollBar) :: bar
     type(QSize) :: hint
     logical :: ok
@@ -135,10 +136,42 @@ program test_widget
     call check(bar%value() == 5, 'the view stays on the same lines while output arrives')
     call term%scrollToBottom()
     call check(bar%value() == bar%maximum(), 'scrollToBottom moves the bar')
+    ! a mouse wheel notch: 3 lines back; and down again
+    wev = QWheelEvent(10.0d0, 10.0d0, 0, 120)
+    ok = QCoreApplication_sendEvent(term, wev)
+    call wev%delete()
+    call check(bar%value() == bar%maximum() - 3, 'wheel notch scrolls 3 lines')
+    wev = QWheelEvent(10.0d0, 10.0d0, 0, -120)
+    ok = QCoreApplication_sendEvent(term, wev)
+    call wev%delete()
+    call check(bar%value() == bar%maximum(), 'wheel notch back down')
     call term%feed(CSI//'?1049h')
     call check(bar%maximum() == 0, 'no scrollback range on the alternate screen')
     call term%feed(CSI//'?1049l')
     call check(bar%maximum() == 16, 'range back on the main screen')
+
+    ! ---- wheel and trackpad steps
+    rp = 0
+    ra = 0
+    total = 0
+    do i = 1, 10                         ! a trackpad: 10 events of 4 px, 16 px lines
+        call wheel_lines(rp, ra, 4, 0, 16, n)
+        call check(n == 0 .or. n == 1, 'trackpad: at most one line per small event')
+        total = total + n
+    end do
+    call check(total == 2 .and. rp == 8, 'trackpad: one line per line height of movement')
+    call wheel_lines(rp, ra, -4, 0, 16, n)
+    call check(n == 0 .and. rp == -4, 'trackpad: turning back drops the rest')
+    call wheel_lines(rp, ra, 40, 0, 16, n)
+    call check(n == 2 .and. rp == 8, 'trackpad: a fast swipe scrolls several lines')
+    rp = 0
+    ra = 0
+    call wheel_lines(rp, ra, 0, 120, 16, n)
+    call check(n == 3, 'wheel: 3 lines per notch')
+    call wheel_lines(rp, ra, 0, 40, 16, n)
+    call check(n == 1 .and. ra == 0, 'high-resolution wheel: a line per third of a notch')
+    call wheel_lines(rp, ra, 0, -120, 16, n)
+    call check(n == -3, 'wheel down')
 
     ! ---- keys reach a program (cat, echoed by the terminal), Tab included
     call term%feed(CSI//'2J'//CSI//'H')

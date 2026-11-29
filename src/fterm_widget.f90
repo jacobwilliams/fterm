@@ -67,7 +67,8 @@ module fterm_widget
         logical :: focused = .false., blink_on = .true.
         integer :: view_offset = 0                 !! lines scrolled back
         integer(int64) :: last_pushed = 0
-        integer :: wheel_rest = 0                  !! part of a wheel notch not yet used
+        integer :: wheel_px = 0                    !! trackpad pixels not yet scrolled
+        integer :: wheel_angle = 0                 !! wheel angle (x3 lines) not yet scrolled
         integer :: mouse_down = -1                 !! button being reported to the program (-1: none)
         integer :: last_mouse_row = 0, last_mouse_col = 0
 
@@ -116,6 +117,9 @@ module fterm_widget
     interface QtfTerminal
         module procedure :: qtfterminal_new
     end interface QtfTerminal
+
+    public :: wheel_lines
+    integer, parameter, public :: WHEEL_LINES_PER_NOTCH = 3
 
 contains
 
@@ -1381,33 +1385,63 @@ contains
         end if
     end subroutine scroll_view
 
+    !> The lines to scroll for one wheel event (positive: back, up).
+    !>
+    !> A trackpad reports pixels (`pixel_dy`): one line per `cell_h` pixels,
+    !> so scrolling follows the fingers a line at a time. A mouse wheel
+    !> reports angles (`angle_dy`, 120 per notch): WHEEL_LINES_PER_NOTCH lines
+    !> per notch, and high-resolution wheels scroll part of that. What is
+    !> left over is kept in `rest_px` and `rest_angle`; turning back drops it,
+    !> so a change of direction takes effect at once.
+    pure subroutine wheel_lines(rest_px, rest_angle, pixel_dy, angle_dy, cell_h, lines)
+        integer, intent(inout) :: rest_px, rest_angle
+        integer, intent(in) :: pixel_dy, angle_dy, cell_h
+        integer, intent(out) :: lines
+        integer :: a
+        lines = 0
+        if (pixel_dy /= 0) then
+            rest_angle = 0
+            if (rest_px * pixel_dy < 0) rest_px = 0
+            rest_px = rest_px + pixel_dy
+            lines = rest_px / max(1, cell_h)
+            rest_px = rest_px - lines * max(1, cell_h)
+        else if (angle_dy /= 0) then
+            rest_px = 0
+            a = angle_dy * WHEEL_LINES_PER_NOTCH
+            if (rest_angle * a < 0) rest_angle = 0
+            rest_angle = rest_angle + a
+            lines = rest_angle / 120
+            rest_angle = rest_angle - lines * 120
+        end if
+    end subroutine wheel_lines
+
     subroutine on_wheel(event, data)
         type(QWheelEvent), intent(in) :: event
         class(*), intent(inout), optional :: data
         integer(int64) :: id
-        integer :: notches, i, col, row
+        integer :: lines, i, col, row
+        type(QPoint) :: pd
         character(len=:), allocatable :: arrow
         select type (data)
         type is (term_state)
-            data%wheel_rest = data%wheel_rest + event%angleDeltaY()
-            notches = data%wheel_rest / 120
-            data%wheel_rest = data%wheel_rest - notches * 120
-            if (notches == 0) return
+            pd = event%pixelDelta()
+            call wheel_lines(data%wheel_px, data%wheel_angle, pd%y, event%angleDeltaY(), data%cell_h, lines)
+            call event%accept()
+            if (lines == 0) return
             if (reporting(data, event%modifiers())) then
                 call hit(data, event%x(), event%y(), id, col, row)
-                do i = 1, abs(notches)
-                    call report_mouse(data, merge(64, 65, notches > 0), row, col, event%modifiers(), .false., .false.)
+                do i = 1, abs(lines)
+                    call report_mouse(data, merge(64, 65, lines > 0), row, col, event%modifiers(), .false., .false.)
                 end do
             else if (data%session%screen%alt) then
                 ! full-screen programs (less, vim) scroll with the arrow keys
-                arrow = key_bytes(merge(KEY_UP, KEY_DOWN, notches > 0), 0, '', data%session%screen%app_cursor)
-                do i = 1, 3 * abs(notches)
+                arrow = key_bytes(merge(KEY_UP, KEY_DOWN, lines > 0), 0, '', data%session%screen%app_cursor)
+                do i = 1, abs(lines)
                     call data%session%send(arrow)
                 end do
             else
-                call scroll_view(data, 3 * notches)
+                call scroll_view(data, lines)
             end if
-            call event%accept()
         end select
     end subroutine on_wheel
 
