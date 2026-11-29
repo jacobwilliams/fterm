@@ -58,7 +58,9 @@ program test_widget
     type(log_t), target :: log
     type(QColor) :: c
     type(QKeyEvent) :: ev
-    integer :: cw, ch, stat
+    integer :: cw, ch, stat, bw, i
+    type(QScrollBar) :: bar
+    type(QSize) :: hint
     logical :: ok
 
     app = QApplication()
@@ -75,10 +77,14 @@ program test_widget
     cw = term%cellWidth()
     ch = term%cellHeight()
     call check(cw > 0 .and. ch > 0, 'cell size from the font')
+    bar = term%scrollBar()
+    hint = bar%sizeHint()
+    bw = hint%width
+    call check(bw > 0, 'a scroll bar')
 
     ! ---- size
-    call term%setMinimumSize(40 * cw + 4, 10 * ch + 4)
-    call term%setMaximumSize(40 * cw + 4, 10 * ch + 4)
+    call term%setMinimumSize(40 * cw + 4 + bw, 10 * ch + 4)
+    call term%setMaximumSize(40 * cw + 4 + bw, 10 * ch + 4)
     call win%show()
     call settle()
     call check_int(term%cols(), 40, 'columns from the widget width')
@@ -110,10 +116,29 @@ program test_widget
     call check_int(log%bells, 1, 'bell emitted')
 
     ! ---- resize
-    call term%setMinimumSize(30 * cw + 4, 6 * ch + 4)
-    call term%setMaximumSize(30 * cw + 4, 6 * ch + 4)
+    call term%setMinimumSize(30 * cw + 4 + bw, 6 * ch + 4)
+    call term%setMaximumSize(30 * cw + 4 + bw, 6 * ch + 4)
     call settle()
     call check(term%cols() == 30 .and. term%rows() == 6, 'resized')
+
+    ! ---- the scroll bar follows the scrollback
+    call term%clear()
+    do i = 1, 20                         ! 20 lines and the cursor's on 6 rows: 15 in the scrollback
+        call term%feed('line'//achar(13)//achar(10))
+    end do
+    call check(bar%maximum() == 15 .and. bar%value() == 15, 'scroll bar range: the scrollback, at the bottom')
+    call bar%setValue(5)                 ! the user drags it up
+    call settle()
+    c = pixel(1, 20)
+    call check(c%r == 30, 'scrolled back (still painted)')
+    call term%feed('more'//achar(13)//achar(10))
+    call check(bar%value() == 5, 'the view stays on the same lines while output arrives')
+    call term%scrollToBottom()
+    call check(bar%value() == bar%maximum(), 'scrollToBottom moves the bar')
+    call term%feed(CSI//'?1049h')
+    call check(bar%maximum() == 0, 'no scrollback range on the alternate screen')
+    call term%feed(CSI//'?1049l')
+    call check(bar%maximum() == 16, 'range back on the main screen')
 
     ! ---- keys reach a program (cat, echoed by the terminal), Tab included
     call term%feed(CSI//'2J'//CSI//'H')

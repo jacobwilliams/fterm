@@ -44,6 +44,9 @@ module fterm_widget
         type(QWinEventNotifier) :: wn
         logical :: have_sn = .false., have_wn = .false.
         type(QTimer) :: blink_timer, exit_timer
+        type(QScrollBar) :: bar                    !! the scrollback position, on the right
+        logical :: bar_visible = .true.
+        logical :: bar_updating = .false.          !! (set while fterm moves the bar itself)
         type(QSignalString) :: titleChanged
         type(QSignalInt) :: finished
         type(QSignal) :: bell
@@ -95,6 +98,8 @@ module fterm_widget
         procedure :: selectAll => term_selectAll
         procedure :: selectedText => term_selectedText
         procedure :: scrollToBottom => term_scrollToBottom
+        procedure :: setScrollBarVisible => term_setScrollBarVisible
+        procedure :: scrollBar => term_scrollBar
         procedure :: isRunning => term_isRunning
         procedure :: exitStatus => term_exitStatus
         procedure :: terminate => term_terminate
@@ -134,9 +139,6 @@ contains
 
         call st%w%setCursor(Qt_IBeamCursor)
         call st%w%setFocusPolicy(Qt_StrongFocus)
-        call st%w%setSizeHint(80 * st%cell_w + 2 * PAD, 24 * st%cell_h + 2 * PAD)
-        call st%w%setMinimumSizeHint(10 * st%cell_w + 2 * PAD, 2 * st%cell_h + 2 * PAD)
-
         st%titleChanged = QSignalString(st%w)
         st%finished = QSignalInt(st%w)
         st%bell = QSignal(st%w)
@@ -150,6 +152,12 @@ contains
         call st%w%wheelEvent%connect(on_wheel, st)
         call st%w%destroyed%connect(on_destroyed, st)
 
+        st%bar = QScrollBar(Qt_Vertical, st%w)
+        call st%bar%setFocusPolicy(Qt_NoFocus)     ! clicking it keeps the focus on the terminal
+        call st%bar%setSingleStep(1)
+        call st%bar%valueChanged%connect(on_bar, st)
+        call update_bar(st)
+
         st%filter = QtfEventFilter(st%w)
         call st%filter%keyPressEvent%connect(on_key, st)
         call st%filter%focusInEvent%connect(on_focus_in, st)
@@ -160,6 +168,7 @@ contains
         st%exit_timer = QTimer(st%w)
         call st%exit_timer%timeout%connect(on_exit_poll, st)
 
+        call set_size_hints(st)
         t%QtfWidget = st%w
         t%st => st
         t%titleChanged = st%titleChanged
@@ -235,6 +244,53 @@ contains
         st%ascent = fm%ascent()
         call fm%delete()
     end subroutine set_font
+
+    !> The width taken by the scroll bar (0 if hidden).
+    integer function bar_width(st)
+        type(term_state), intent(in) :: st
+        type(QSize) :: hint
+        bar_width = 0
+        if (.not. st%bar_visible) return
+        hint = st%bar%sizeHint()
+        bar_width = max(0, hint%width)
+    end function bar_width
+
+    !> Room for 80 x 24 cells (and the scroll bar); at least 10 x 2.
+    subroutine set_size_hints(st)
+        type(term_state), intent(inout) :: st
+        call st%w%setSizeHint(80 * st%cell_w + 2 * PAD + bar_width(st), 24 * st%cell_h + 2 * PAD)
+        call st%w%setMinimumSizeHint(10 * st%cell_w + 2 * PAD + bar_width(st), 2 * st%cell_h + 2 * PAD)
+    end subroutine set_size_hints
+
+    !> Show the scrollback position on the scroll bar: its value runs from 0
+    !> (the oldest line at the top) to the scrollback length (the bottom).
+    subroutine update_bar(st)
+        type(term_state), intent(inout) :: st
+        integer :: n
+        if (.not. st%alive) return
+        associate (scr => st%session%screen)
+            n = scr%sb_count
+            if (scr%alt) n = 0                     ! full-screen programs: no scrollback view
+            st%bar_updating = .true.
+            call st%bar%setPageStep(max(1, scr%rows))
+            call st%bar%setRange(0, n)
+            call st%bar%setValue(n - min(st%view_offset, n))
+            st%bar_updating = .false.
+        end associate
+    end subroutine update_bar
+
+    !> The user moved the scroll bar.
+    subroutine on_bar(value, data)
+        integer, intent(in) :: value
+        class(*), intent(inout), optional :: data
+        select type (data)
+        type is (term_state)
+            if (data%bar_updating) return
+            if (data%session%screen%alt) return
+            data%view_offset = min(max(data%session%screen%sb_count - value, 0), data%session%screen%sb_count)
+            call data%w%update()
+        end select
+    end subroutine on_bar
 
     ! ==================================================================
     ! the API
@@ -335,6 +391,7 @@ contains
         call self%st%session%screen%set_scrollback_limit(n)
         self%st%view_offset = min(self%st%view_offset, self%st%session%screen%sb_count)
         self%st%has_sel = .false.
+        call update_bar(self%st)
         if (self%st%alive) call self%st%w%update()
     end subroutine term_setScrollbackLines
 
@@ -356,8 +413,7 @@ contains
                 if (pointSize > 0) pt = pointSize
             end if
             call set_font(st, fam, pt)
-            call st%w%setSizeHint(80 * st%cell_w + 2 * PAD, 24 * st%cell_h + 2 * PAD)
-            call st%w%setMinimumSizeHint(10 * st%cell_w + 2 * PAD, 2 * st%cell_h + 2 * PAD)
+            call set_size_hints(st)
             call fit_to_widget(st)
             call st%w%update()
         end associate
@@ -370,6 +426,7 @@ contains
         call self%st%session%screen%clear_all()
         self%st%view_offset = 0
         self%st%has_sel = .false.
+        call update_bar(self%st)
         if (self%st%alive) call self%st%w%update()
     end subroutine term_clear
 
@@ -419,8 +476,27 @@ contains
         class(QtfTerminal), intent(inout) :: self
         if (.not. associated(self%st)) return
         self%st%view_offset = 0
+        call update_bar(self%st)
         if (self%st%alive) call self%st%w%update()
     end subroutine term_scrollToBottom
+
+    !> Show (default) or hide the scroll bar.
+    subroutine term_setScrollBarVisible(self, visible)
+        class(QtfTerminal), intent(inout) :: self
+        logical, intent(in) :: visible
+        if (.not. associated(self%st)) return
+        self%st%bar_visible = visible
+        call set_size_hints(self%st)
+        call fit_to_widget(self%st)
+        call self%st%w%update()
+    end subroutine term_setScrollBarVisible
+
+    !> The scroll bar (e.g. to style it).
+    function term_scrollBar(self) result(bar)
+        class(QtfTerminal), intent(in) :: self
+        type(QScrollBar) :: bar
+        if (associated(self%st)) bar = self%st%bar
+    end function term_scrollBar
 
     !> True while the started program runs.
     logical function term_isRunning(self)
@@ -533,6 +609,7 @@ contains
             if (st%view_offset > 0) st%view_offset = min(st%view_offset + pushed, scr%sb_count)
             if (st%alive) then
                 call st%w%setMouseTracking(scr%mouse_mode == MOUSE_ANY)
+                call update_bar(st)
                 st%blink_on = .true.
                 call st%w%update()
             end if
@@ -593,10 +670,15 @@ contains
     subroutine fit_to_widget(st)
         type(term_state), intent(inout) :: st
         integer :: rows, cols
-        cols = max(2, (st%w%width() - 2 * PAD) / st%cell_w)
+        integer :: bw
+        bw = bar_width(st)
+        call st%bar%setVisible(st%bar_visible)
+        if (st%bar_visible) call st%bar%setGeometry(QRect(st%w%width() - bw, 0, bw, st%w%height()))
+        cols = max(2, (st%w%width() - bw - 2 * PAD) / st%cell_w)
         rows = max(1, (st%w%height() - 2 * PAD) / st%cell_h)
         call st%session%resize(rows, cols)
         st%view_offset = min(st%view_offset, st%session%screen%sb_count)
+        call update_bar(st)
     end subroutine fit_to_widget
 
     subroutine on_resize(event, data)
@@ -1006,7 +1088,10 @@ contains
         end associate
         if (len(bytes) == 0) return
         call st%session%send(bytes)
-        st%view_offset = 0
+        if (st%view_offset /= 0) then
+            st%view_offset = 0
+            call update_bar(st)
+        end if
         st%blink_on = .true.
         call st%blink_timer%start(BLINK_MS)
         call st%w%update()
@@ -1068,6 +1153,7 @@ contains
         if (len(text) == 0) return
         call st%session%send(paste_bytes(text, st%session%screen%bracketed_paste))
         st%view_offset = 0
+        call update_bar(st)
         if (st%alive) call st%w%update()
     end subroutine paste_from
 
@@ -1290,6 +1376,7 @@ contains
         if (st%session%screen%alt) v = 0
         if (v /= st%view_offset) then
             st%view_offset = v
+            call update_bar(st)
             call st%w%update()
         end if
     end subroutine scroll_view
