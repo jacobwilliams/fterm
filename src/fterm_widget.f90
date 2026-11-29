@@ -52,6 +52,9 @@ module fterm_widget
         ! font and cell size
         type(QFont) :: fonts(0:3)                  !! regular, bold, italic, bold italic
         integer :: cell_w = 8, cell_h = 16, ascent = 12
+        !> The font's advance is exactly cell_w pixels, so a run of characters
+        !> can be drawn with one drawText; otherwise each is drawn in its cell.
+        logical :: exact_runs = .false.
 
         ! colors (packed 0xRRGGBB)
         integer :: palette(0:255) = 0
@@ -225,6 +228,9 @@ contains
         end do
         fm = QFontMetrics(st%fonts(0))
         st%cell_w = max(1, fm%horizontalAdvance('M'))
+        ! advances are fractional (and horizontalAdvance rounds them): if 64
+        ! characters are not exactly 64 cells, runs would drift from the grid
+        st%exact_runs = fm%horizontalAdvance(repeat('M', 64)) == 64 * st%cell_w
         st%cell_h = max(1, fm%height())
         st%ascent = fm%ascent()
         call fm%delete()
@@ -815,11 +821,18 @@ contains
                             if (.not. same_run(c0, c + 1)) exit
                             c = c + 1
                         end do
-                        run = repeat(' ', c - c0 + 1)
-                        do k = c0, c
-                            run(k - c0 + 1:k - c0 + 1) = achar(cells(k)%ch)
-                        end do
-                        call p%drawText(x, y + st%ascent, run)
+                        if (st%exact_runs) then
+                            run = repeat(' ', c - c0 + 1)
+                            do k = c0, c
+                                run(k - c0 + 1:k - c0 + 1) = achar(cells(k)%ch)
+                            end do
+                            call p%drawText(x, y + st%ascent, run)
+                        else
+                            do k = c0, c
+                                if (cells(k)%ch /= 32) &
+                                    call p%drawText(PAD + (k - 1) * st%cell_w, y + st%ascent, achar(cells(k)%ch))
+                            end do
+                        end if
                         call decorate(c0, c)
                     else
                         call p%drawText(x, y + st%ascent, cell_string(cells(c)))
