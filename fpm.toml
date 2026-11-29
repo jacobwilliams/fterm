@@ -1,0 +1,23 @@
+name = "fterm"
+author = "Jacob Williams"
+maintainer = "Jacob Williams"
+copyright = "Copyright (C) 2026 Jacob Williams"
+license = "BSD-3-Clause"
+description = "A Fortran terminal library"
+homepage = "https://github.com/jacobwilliams/fterm"
+
+[build]
+auto-executables = true
+auto-examples = true
+auto-tests = true
+
+# [dependencies]
+
+# [dev-dependencies]
+# fplotlib = { git = "https://github.com/fortran-lang/fplotlib" }
+
+[library]
+source-dir = "src"
+
+[install]
+library = true
