@@ -1,0 +1,140 @@
+!> The pseudo-terminal: spawn short commands and read their output; the
+!> child sees a terminal of the right size; exit status; kill; a session
+!> answering the program's cursor-position query.
+program test_pty
+
+    use fterm_pty
+    use fterm_session
+    use fterm_testing
+    implicit none
+
+    type(pty_t) :: p
+    type(session_t) :: ses
+    character(len=:), allocatable :: out
+    integer :: stat
+    logical :: done
+
+    if (platform() == PLATFORM_WINDOWS) then
+        ! ---- Windows: cmd /c
+        call p%spawn('cmd.exe', [character(len=24) :: '/c', 'echo fterm-hello'], rows=30, cols=100, stat=stat)
+        call check(stat == 0, 'spawn cmd')
+        out = read_all(p, 10.0)
+        call check(index(out, 'fterm-hello') > 0, 'read the output of cmd /c echo')
+        call check(p%exited .and. p%exit_status == 0, 'exit status 0')
+        call p%close()
+        call finish('test_pty')
+        stop
+    end if
+
+    ! ---- output, a terminal, the size
+    call p%spawn('sh', [character(len=80) :: '-c', &
+                 'printf "hello\n"; test -t 0 && echo TTY; stty size; echo "TERM=$TERM"; exit 3'], &
+                 rows=30, cols=100, stat=stat)
+    call check(stat == 0 .and. p%is_open(), 'spawn sh')
+    out = read_all(p, 10.0)
+    call check(index(out, 'hello') > 0, 'read the output')
+    call check(index(out, 'TTY') > 0, 'the child sees a terminal')
+    call check(index(out, '30 100') > 0, 'the child sees the size (stty size)')
+    call check(index(out, 'TERM=xterm-256color') > 0, 'TERM is set')
+    call check(p%exited .and. p%exit_status == 3, 'exit status 3')
+    call p%close()
+    call check(.not. p%is_open(), 'closed')
+
+    ! ---- resize, the working directory, the environment
+    call p%spawn('sh', [character(len=80) :: '-c', 'sleep 0.3; stty size; pwd; echo "X=$FTERM_X"'], cwd='/', &
+                 env=[character(len=16) :: 'FTERM_X=42'], rows=10, cols=20)
+    call p%resize(40, 120)
+    out = read_all(p, 10.0)
+    call check(index(out, '40 120') > 0, 'resize')
+    call check(index(out, achar(10)//'/'//achar(13)) > 0 .or. index(out, achar(10)//'/'//achar(10)) > 0, 'cwd')
+    call check(index(out, 'X=42') > 0, 'environment')
+    call p%close()
+
+    ! ---- kill
+    call p%spawn('sh', [character(len=16) :: '-c', 'sleep 30'])
+    call p%kill()
+    out = read_all(p, 5.0)
+    call check(p%exited, 'kill ends the program')
+    call p%close()
+
+    ! ---- a program that does not exist
+    call p%spawn('fterm-no-such-program', stat=stat)
+    out = read_all(p, 5.0)
+    call check(p%exited .and. p%exit_status == 127, 'exec failure: status 127')
+    call p%close()
+
+    ! ---- a session: output to the screen, replies to the program
+    call ses%init(24, 80)
+    call ses%start('sh', [character(len=120) :: '-c', &
+                   'stty raw -echo; printf "\033[5;7H\033[6n"; dd bs=1 count=6 2>/dev/null | od -c | head -1'], &
+                   stat=stat)
+    call check(stat == 0, 'session started')
+    done = .false.
+    call wait_session(ses, 10.0)
+    call check(index(ses%screen%text(), '[   5   ;   7   R') > 0, 'the session replied to DSR 6')
+    if (index(ses%screen%text(), '[   5   ;   7   R') == 0) print '(A)', ses%screen%text()
+    call check(.not. ses%is_running() .and. ses%exit_status == 0, 'session finished')
+    call ses%close()
+
+    call finish('test_pty')
+
+contains
+
+    !> Everything the program writes, until it exits (or `timeout` seconds).
+    function read_all(p, timeout) result(s)
+        type(pty_t), intent(inout) :: p
+        real, intent(in) :: timeout
+        character(len=:), allocatable :: s, chunk
+        real :: t0, t
+        s = ''
+        call cpu_or_wall(t0)
+        do
+            chunk = p%read()
+            s = s // chunk
+            if (p%closed .and. p%poll_exit()) exit
+            if (len(chunk) == 0) then
+                if (p%poll_exit()) then
+                    chunk = p%read()
+                    s = s // chunk
+                    exit
+                end if
+                call nap()
+            end if
+            call cpu_or_wall(t)
+            if (t - t0 > timeout) exit
+        end do
+    end function read_all
+
+    subroutine wait_session(ses, timeout)
+        type(session_t), intent(inout) :: ses
+        real, intent(in) :: timeout
+        real :: t0, t
+        logical :: got
+        call cpu_or_wall(t0)
+        do
+            got = ses%pump()
+            if (ses%check_exit()) exit
+            if (.not. got) call nap()
+            call cpu_or_wall(t)
+            if (t - t0 > timeout) exit
+        end do
+    end subroutine wait_session
+
+    subroutine cpu_or_wall(t)
+        real, intent(out) :: t
+        integer :: count, rate
+        call system_clock(count, rate)
+        t = real(count) / real(rate)
+    end subroutine cpu_or_wall
+
+    !> Wait about 10 ms (busy, but standard Fortran has no sleep).
+    subroutine nap()
+        real :: t0, t
+        call cpu_or_wall(t0)
+        do
+            call cpu_or_wall(t)
+            if (t - t0 > 0.01) exit
+        end do
+    end subroutine nap
+
+end program test_pty

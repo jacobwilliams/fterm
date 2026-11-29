@@ -1,0 +1,236 @@
+!> QtfTerminal, headless (QT_QPA_PLATFORM=offscreen): size after a resize,
+!> painted colors and the cursor, the title signal, keys (including Tab)
+!> reaching a program, and the finished signal.
+module test_widget_slots
+
+    implicit none
+
+    type :: log_t
+        character(len=:), allocatable :: title
+        integer :: finished = -999
+        integer :: bells = 0
+    end type log_t
+
+contains
+
+    subroutine on_title(title, data)
+        character(len=*), intent(in) :: title
+        class(*), intent(inout), optional :: data
+        select type (data)
+        type is (log_t)
+            data%title = title
+        end select
+    end subroutine on_title
+
+    subroutine on_finished(code, data)
+        integer, intent(in) :: code
+        class(*), intent(inout), optional :: data
+        select type (data)
+        type is (log_t)
+            data%finished = code
+        end select
+    end subroutine on_finished
+
+    subroutine on_bell(data)
+        class(*), intent(inout), optional :: data
+        select type (data)
+        type is (log_t)
+            data%bells = data%bells + 1
+        end select
+    end subroutine on_bell
+
+end module test_widget_slots
+
+program test_widget
+
+    use qt
+    use fterm
+    use fterm_testing
+    use test_widget_slots
+    implicit none
+
+    character(len=*), parameter :: ESC = achar(27), CSI = achar(27)//'['
+    type(QApplication) :: app
+    type(QWidget) :: win
+    type(QLineEdit) :: other
+    type(QVBoxLayout) :: layout
+    type(QtfTerminal) :: term
+    type(log_t), target :: log
+    type(QColor) :: c
+    type(QKeyEvent) :: ev
+    integer :: cw, ch, stat
+    logical :: ok
+
+    app = QApplication()
+    win = QWidget()
+    layout = QVBoxLayout(win)
+    term = QtfTerminal(win)
+    other = QLineEdit(parent=win)        ! something else to take the focus
+    call layout%addWidget(term)
+    call layout%addWidget(other)
+    call term%titleChanged%connect(on_title, log)
+    call term%finished%connect(on_finished, log)
+    call term%bell%connect(on_bell, log)
+
+    cw = term%cellWidth()
+    ch = term%cellHeight()
+    call check(cw > 0 .and. ch > 0, 'cell size from the font')
+
+    ! ---- size
+    call term%setMinimumSize(40 * cw + 4, 10 * ch + 4)
+    call term%setMaximumSize(40 * cw + 4, 10 * ch + 4)
+    call win%show()
+    call settle()
+    call check_int(term%cols(), 40, 'columns from the widget width')
+    call check_int(term%rows(), 10, 'rows from the widget height')
+
+    ! ---- painting
+    call term%feed(CSI//'41m  '//CSI//'0m'//CSI//'5;1H'//CSI//'38;2;0;255;0m'//repeat('#', 10)//CSI//'0m')
+    call settle()
+    c = pixel(1, 1)
+    call check(c%r == 205 .and. c%g == 49 .and. c%b == 49, 'red background (SGR 41)')
+    c = pixel(1, 8)
+    call check(c%r == 30 .and. c%g == 30 .and. c%b == 30, 'default background')
+    call check(any_pixel_green(5, 3), 'green text (SGR 38;2)')
+
+    ! ---- the cursor: a block when focused
+    call term%setFocus()
+    call settle()
+    if (term%hasFocus()) then
+        c = pixel(5, 11)
+        call check(c%r == 212 .and. c%g == 212 .and. c%b == 212, 'block cursor')
+    else
+        print '(A)', 'note: the offscreen platform did not give the focus; cursor check skipped'
+    end if
+
+    ! ---- signals from output
+    call term%feed(ESC//']0;fterm test'//achar(7)//achar(7))
+    call check(allocated(log%title), 'titleChanged emitted')
+    if (allocated(log%title)) call check_str(log%title, 'fterm test', 'title text')
+    call check_int(log%bells, 1, 'bell emitted')
+
+    ! ---- resize
+    call term%setMinimumSize(30 * cw + 4, 6 * ch + 4)
+    call term%setMaximumSize(30 * cw + 4, 6 * ch + 4)
+    call settle()
+    call check(term%cols() == 30 .and. term%rows() == 6, 'resized')
+
+    ! ---- keys reach a program (cat, echoed by the terminal), Tab included
+    call term%feed(CSI//'2J'//CSI//'H')
+    call term%start('cat', stat=stat)
+    call check(stat == 0 .and. term%isRunning(), 'cat started')
+    call settle()
+    call term%setFocus()
+    call key(Qt_Key_X, 0, 'x')
+    call key(Qt_Key_Tab, 0, achar(9))
+    call key(Qt_Key_Y, 0, 'y')
+    ok = wait_for('x       y')
+    call check(ok, 'keys and Tab reach the program')
+    if (.not. ok) print '(A)', '      screen: "'//visible(term%screenText())//'"'
+    call check(.not. other%hasFocus(), 'Tab did not move the focus')
+
+    ! ---- selection and copy
+    call term%selectAll()
+    call check(index(term%selectedText(), 'x') > 0, 'select all')
+
+    ! ---- finished
+    call term%sendText(achar(13)//achar(4))   ! Enter, then Ctrl+D: end of input for cat
+    ok = wait_finished()
+    call check(ok .and. log%finished == 0, 'finished emitted with exit code 0')
+    call check(.not. term%isRunning(), 'not running')
+
+    call win%delete()
+    call finish('test_widget')
+
+contains
+
+    subroutine settle()
+        integer :: i
+        do i = 1, 20
+            call QApplication_processEvents()
+        end do
+    end subroutine settle
+
+    !> The color in the middle of a cell.
+    type(QColor) function pixel(row, col)
+        integer, intent(in) :: row, col
+        type(QPixmap) :: pm
+        type(QImage) :: img
+        real :: dpr
+        pm = term%grab()
+        img = pm%toImage()
+        dpr = real(img%width()) / real(term%width())
+        pixel = img%pixelColor(nint(dpr * (2 + (col - 1) * cw + cw / 2)), nint(dpr * (2 + (row - 1) * ch + ch / 2)))
+        call img%delete()
+    end function pixel
+
+    !> True if some pixel of the cells (row, 1..ncols) is green.
+    logical function any_pixel_green(row, ncols)
+        integer, intent(in) :: row, ncols
+        type(QPixmap) :: pm
+        type(QImage) :: img
+        type(QColor) :: k
+        integer :: x, y
+        real :: dpr
+        pm = term%grab()
+        img = pm%toImage()
+        dpr = real(img%width()) / real(term%width())
+        any_pixel_green = .false.
+        do y = nint(dpr * (2 + (row - 1) * ch)), nint(dpr * (2 + row * ch)) - 1
+            do x = nint(dpr * 2), nint(dpr * (2 + ncols * cw)) - 1
+                k = img%pixelColor(x, y)
+                if (k%g > 150 .and. k%r < 100 .and. k%b < 100) then
+                    any_pixel_green = .true.
+                    exit
+                end if
+            end do
+            if (any_pixel_green) exit
+        end do
+        call img%delete()
+    end function any_pixel_green
+
+    !> A key press sent to the terminal widget.
+    subroutine key(code, mods, text)
+        integer, intent(in) :: code, mods
+        character(len=*), intent(in) :: text
+        logical :: r
+        ev = QKeyEvent(QEvent_KeyPress, code, mods, text)
+        r = QCoreApplication_sendEvent(term, ev)
+        call ev%delete()
+    end subroutine key
+
+    real function now()
+        integer :: count, rate
+        call system_clock(count, rate)
+        now = real(count) / real(rate)
+    end function now
+
+    logical function wait_for(text)
+        character(len=*), intent(in) :: text
+        real :: t0
+        t0 = now()
+        wait_for = .false.
+        do while (now() - t0 < 10.0)
+            call QApplication_processEvents()
+            call term%processOutput()
+            if (index(term%screenText(), text) > 0) then
+                wait_for = .true.
+                return
+            end if
+        end do
+    end function wait_for
+
+    logical function wait_finished()
+        real :: t0
+        t0 = now()
+        wait_finished = .false.
+        do while (now() - t0 < 10.0)
+            call QApplication_processEvents()
+            if (log%finished /= -999) then
+                wait_finished = .true.
+                return
+            end if
+        end do
+    end function wait_finished
+
+end program test_widget

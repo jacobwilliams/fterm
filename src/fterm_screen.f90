@@ -1,0 +1,1475 @@
+!> The terminal screen: a grid of character cells and everything the escape
+!> sequences change -- the cursor, the pen (colors and attributes), modes,
+!> the scroll region, tab stops, the alternate screen and the scrollback.
+!>
+!> `screen_t` extends the parser's `vt_handler`, so `feed` turns a
+!> program's output straight into screen contents. Replies the program waits
+!> for (cursor position, device attributes) collect in `response`; whoever
+!> owns the pseudo-terminal sends them back (`take_response`).
+!>
+!> Cells hold only integers (see PLAN.md: gfortran and allocatable character
+!> components in structure constructors). Rows and columns are 1-based.
+module fterm_screen
+
+    use iso_fortran_env, only: int32, int64
+    use fterm_utf8, only: char_width, utf8_encode
+    use fterm_vt, only: vt_handler, vt_params, vt_parser
+    implicit none
+    private
+
+    ! ---- colors: COLOR_DEFAULT, an index 0..255, or COLOR_RGB + r*65536 + g*256 + b
+    integer(int32), parameter, public :: COLOR_DEFAULT = -1
+    integer(int32), parameter, public :: COLOR_RGB = int(z'01000000', int32)
+
+    ! ---- attribute bits
+    integer(int32), parameter, public :: ATTR_BOLD = 1, ATTR_FAINT = 2, ATTR_ITALIC = 4, &
+        ATTR_UNDERLINE = 8, ATTR_BLINK = 16, ATTR_INVERSE = 32, ATTR_INVISIBLE = 64, &
+        ATTR_STRIKE = 128, ATTR_WIDE = 256, ATTR_WIDE_CONT = 512
+    !> The attributes the pen sets (not the width bits).
+    integer(int32), parameter :: PEN_ATTRS = 255
+
+    ! ---- mouse tracking modes (mouse_mode)
+    integer, parameter, public :: MOUSE_OFF = 0, MOUSE_CLICK = 1000, MOUSE_DRAG = 1002, MOUSE_ANY = 1003
+
+    ! ---- character sets
+    integer, parameter :: CS_ASCII = 0, CS_DEC_GRAPHICS = 1, CS_UK = 2
+
+    !> One character cell. A wide character takes two cells: the first has
+    !> ATTR_WIDE, the second ATTR_WIDE_CONT and code point 0.
+    type, public :: cell_t
+        integer(int32) :: ch = 32                  !! code point
+        integer(int32) :: fg = COLOR_DEFAULT
+        integer(int32) :: bg = COLOR_DEFAULT
+        integer(int32) :: attr = 0
+        integer(int32) :: mark1 = 0                !! combining marks (0: none)
+        integer(int32) :: mark2 = 0
+    end type cell_t
+
+    !> One line of cells. Scrollback lines are trimmed of trailing blanks.
+    type, public :: line_t
+        type(cell_t), allocatable :: cells(:)
+        logical :: wrapped = .false.               !! continues on the next line (auto-wrap)
+    end type line_t
+
+    !> What DECSC saves.
+    type :: saved_cursor_t
+        integer :: row = 1, col = 1
+        logical :: wrap_pending = .false.
+        integer(int32) :: fg = COLOR_DEFAULT, bg = COLOR_DEFAULT, attr = 0
+        logical :: origin = .false.
+        integer :: g(0:1) = CS_ASCII
+        integer :: gl = 0
+    end type saved_cursor_t
+
+    !> The screen.
+    type, extends(vt_handler), public :: screen_t
+        integer :: rows = 0, cols = 0
+        type(line_t), allocatable :: lines(:)      !! the screen being shown
+        type(line_t), allocatable :: other(:)      !! the other one (the main screen while `alt`)
+        logical :: alt = .false.                   !! the alternate screen is shown
+
+        ! cursor and pen
+        integer :: row = 1, col = 1
+        logical :: wrap_pending = .false.          !! a character was written in the last column
+        integer(int32) :: fg = COLOR_DEFAULT, bg = COLOR_DEFAULT, attr = 0
+        type(saved_cursor_t) :: saved(0:1)         !! DECSC, for the main (0) and alternate (1) screens
+        integer(int32) :: last_char = 0            !! for REP
+
+        ! scroll region and tabs
+        integer :: top = 1, bottom = 0
+        logical, allocatable :: tabs(:)
+
+        ! modes
+        logical :: autowrap = .true.               !! DECAWM (7)
+        logical :: origin = .false.                !! DECOM (6)
+        logical :: insert = .false.                !! IRM (4)
+        logical :: newline_mode = .false.          !! LNM (20)
+        logical :: app_cursor = .false.            !! DECCKM (1)
+        logical :: app_keypad = .false.            !! DECKPAM / DECKPNM
+        logical :: bracketed_paste = .false.       !! 2004
+        logical :: cursor_visible = .true.         !! DECTCEM (25)
+        logical :: reverse_video = .false.         !! DECSCNM (5)
+        logical :: focus_events = .false.          !! 1004
+        logical :: mouse_sgr = .false.             !! 1006
+        logical :: sync_output = .false.           !! 2026
+        integer :: mouse_mode = MOUSE_OFF          !! 1000, 1002 or 1003
+        integer :: cursor_shape = 0                !! DECSCUSR (0..6)
+
+        ! character sets
+        integer :: g(0:1) = CS_ASCII
+        integer :: gl = 0
+
+        ! scrollback: a ring of lines, oldest first from sb_first
+        type(line_t), allocatable :: sb(:)
+        integer :: sb_limit = 1000
+        integer :: sb_first = 1, sb_count = 0
+        integer(int64) :: sb_dropped = 0           !! lines dropped from the ring since the start
+        integer(int64) :: sb_pushed = 0            !! lines added to the scrollback since the start
+
+        ! changes, for whoever shows the screen
+        logical, allocatable :: dirty(:)           !! rows changed since `clear_dirty`
+        character(len=:), allocatable :: title
+        logical :: title_changed = .false.
+        integer :: bells = 0                       !! BEL count (the owner resets it)
+        character(len=:), allocatable :: response  !! bytes to send back to the program
+
+        type(vt_parser) :: parser
+    contains
+        procedure :: init => screen_init
+        procedure :: feed => screen_feed
+        procedure :: resize => screen_resize
+        procedure :: reset => screen_reset
+        procedure :: set_scrollback_limit
+        procedure :: clear_scrollback
+        procedure :: clear_all
+        procedure :: take_response
+        procedure :: clear_dirty
+        procedure :: any_dirty
+        procedure :: mark_all_dirty
+        procedure :: cell => screen_cell
+        procedure :: row_text
+        procedure :: text => screen_text
+        procedure :: history_count
+        procedure :: line_by_id
+        procedure :: first_line_id
+        procedure :: last_line_id
+        procedure :: view_top_id
+        procedure :: line_text
+        ! vt_handler
+        procedure :: vt_print => screen_print
+        procedure :: vt_execute => screen_execute
+        procedure :: vt_csi => screen_csi
+        procedure :: vt_esc => screen_esc
+        procedure :: vt_osc => screen_osc
+    end type screen_t
+
+    public :: color_rgb_value, is_blank_cell
+
+contains
+
+    ! ==================================================================
+    ! setup
+
+    !> A screen of `rows` x `cols` cells, with `scrollback` lines of history.
+    subroutine screen_init(self, rows, cols, scrollback)
+        class(screen_t), intent(inout) :: self
+        integer, intent(in) :: rows, cols
+        integer, intent(in), optional :: scrollback
+        self%rows = max(1, rows)
+        self%cols = max(1, cols)
+        if (present(scrollback)) self%sb_limit = max(0, scrollback)
+        call new_lines(self%lines, self%rows, self%cols)
+        call new_lines(self%other, self%rows, self%cols)
+        if (allocated(self%sb)) deallocate(self%sb)
+        allocate(self%sb(max(1, self%sb_limit)))
+        self%sb_first = 1
+        self%sb_count = 0
+        self%sb_dropped = 0
+        self%sb_pushed = 0
+        self%alt = .false.
+        if (allocated(self%dirty)) deallocate(self%dirty)
+        allocate(self%dirty(self%rows))
+        self%dirty = .true.
+        self%title = ''
+        self%response = ''
+        call self%parser%reset()
+        call reset_state(self)
+    end subroutine screen_init
+
+    subroutine new_lines(lines, rows, cols)
+        type(line_t), allocatable, intent(inout) :: lines(:)
+        integer, intent(in) :: rows, cols
+        integer :: r
+        if (allocated(lines)) deallocate(lines)
+        allocate(lines(rows))
+        do r = 1, rows
+            allocate(lines(r)%cells(cols))
+        end do
+    end subroutine new_lines
+
+    !> Modes, cursor, pen, region and tabs to their power-on values.
+    subroutine reset_state(self)
+        type(screen_t), intent(inout) :: self
+        integer :: c
+        self%row = 1
+        self%col = 1
+        self%wrap_pending = .false.
+        self%fg = COLOR_DEFAULT
+        self%bg = COLOR_DEFAULT
+        self%attr = 0
+        self%saved = saved_cursor_t()
+        self%top = 1
+        self%bottom = self%rows
+        self%autowrap = .true.
+        self%origin = .false.
+        self%insert = .false.
+        self%newline_mode = .false.
+        self%app_cursor = .false.
+        self%app_keypad = .false.
+        self%bracketed_paste = .false.
+        self%cursor_visible = .true.
+        self%reverse_video = .false.
+        self%focus_events = .false.
+        self%mouse_sgr = .false.
+        self%sync_output = .false.
+        self%mouse_mode = MOUSE_OFF
+        self%cursor_shape = 0
+        self%g = CS_ASCII
+        self%gl = 0
+        self%last_char = 0
+        if (allocated(self%tabs)) deallocate(self%tabs)
+        allocate(self%tabs(self%cols))
+        self%tabs = [(mod(c - 1, 8) == 0 .and. c > 1, c = 1, self%cols)]
+    end subroutine reset_state
+
+    !> RIS: back to the initial state (the scrollback is kept).
+    subroutine screen_reset(self)
+        class(screen_t), intent(inout) :: self
+        integer :: r
+        if (self%alt) call swap_screens(self)
+        call reset_state(self)
+        do r = 1, self%rows
+            call blank_line(self, self%lines(r))
+        end do
+        self%title = ''
+        self%title_changed = .true.
+        call self%mark_all_dirty()
+    end subroutine screen_reset
+
+    !> Feed a program's output.
+    subroutine screen_feed(self, bytes)
+        class(screen_t), intent(inout) :: self
+        character(len=*), intent(in) :: bytes
+        type(vt_parser) :: p
+        ! the parser is part of the screen; work on a copy so that it is not
+        ! changed through two names while it calls back into the screen
+        p = self%parser
+        call p%feed(bytes, self)
+        self%parser = p
+    end subroutine screen_feed
+
+    !> The bytes to send back to the program, and forget them.
+    function take_response(self) result(s)
+        class(screen_t), intent(inout) :: self
+        character(len=:), allocatable :: s
+        s = self%response
+        self%response = ''
+    end function take_response
+
+    subroutine clear_dirty(self)
+        class(screen_t), intent(inout) :: self
+        self%dirty = .false.
+    end subroutine clear_dirty
+
+    logical function any_dirty(self)
+        class(screen_t), intent(in) :: self
+        any_dirty = any(self%dirty)
+    end function any_dirty
+
+    subroutine mark_all_dirty(self)
+        class(screen_t), intent(inout) :: self
+        self%dirty = .true.
+    end subroutine mark_all_dirty
+
+    ! ==================================================================
+    ! size
+
+    !> Change the size. Lines are cut or padded on the right (no reflow);
+    !> when rows are removed and the cursor would fall off, the top lines go
+    !> to the scrollback, so the cursor's line stays visible.
+    subroutine screen_resize(self, rows, cols)
+        class(screen_t), intent(inout) :: self
+        integer, intent(in) :: rows, cols
+        integer :: nr, nc, shift, c
+        logical, allocatable :: tabs(:)
+        nr = max(1, rows)
+        nc = max(1, cols)
+        if (nr == self%rows .and. nc == self%cols) return
+        shift = max(0, self%row - nr)
+        call resize_lines(self, self%lines, nr, nc, shift, .not. self%alt)
+        call resize_lines(self, self%other, nr, nc, 0, .false.)
+        self%row = self%row - shift
+        self%rows = nr
+        allocate(tabs(nc))
+        tabs = [(mod(c - 1, 8) == 0 .and. c > 1, c = 1, nc)]
+        tabs(1:min(nc, self%cols)) = self%tabs(1:min(nc, self%cols))
+        call move_alloc(tabs, self%tabs)
+        self%cols = nc
+        self%top = 1
+        self%bottom = nr
+        self%row = min(max(self%row, 1), nr)
+        self%col = min(self%col, nc)
+        self%wrap_pending = .false.
+        self%saved%row = min(self%saved%row, nr)
+        self%saved%col = min(self%saved%col, nc)
+        deallocate(self%dirty)
+        allocate(self%dirty(nr))
+        self%dirty = .true.
+    end subroutine screen_resize
+
+    subroutine resize_lines(self, lines, nr, nc, shift, save)
+        type(screen_t), intent(inout) :: self
+        type(line_t), allocatable, intent(inout) :: lines(:)
+        integer, intent(in) :: nr, nc, shift
+        logical, intent(in) :: save          !! lines shifted off the top go to the scrollback
+        type(line_t), allocatable :: new(:)
+        type(cell_t), allocatable :: cells(:)
+        integer :: r, src, n
+        allocate(new(nr))
+        do r = 1, shift
+            if (save) call push_scrollback(self, lines(r))
+        end do
+        do r = 1, nr
+            src = r + shift
+            allocate(cells(nc))
+            if (src <= size(lines)) then
+                n = min(nc, size(lines(src)%cells))
+                cells(1:n) = lines(src)%cells(1:n)
+                if (n < nc) cells(n + 1:) = cell_t()
+                ! a wide character cut in half at the right edge
+                if (iand(cells(nc)%attr, ATTR_WIDE) /= 0) cells(nc) = cell_t()
+                new(r)%wrapped = lines(src)%wrapped .and. nc >= size(lines(src)%cells)
+            end if
+            call move_alloc(cells, new(r)%cells)
+        end do
+        call move_alloc(new, lines)
+    end subroutine resize_lines
+
+    ! ==================================================================
+    ! scrollback
+
+    !> The number of lines kept in the scrollback (0: none). Older lines are dropped.
+    subroutine set_scrollback_limit(self, n)
+        class(screen_t), intent(inout) :: self
+        integer, intent(in) :: n
+        type(line_t), allocatable :: sb(:)
+        integer :: keep, i, k
+        keep = min(self%sb_count, max(0, n))
+        allocate(sb(max(1, n)))
+        do i = 1, keep
+            k = sb_slot(self, self%sb_count - keep + i)
+            call move_alloc(self%sb(k)%cells, sb(i)%cells)
+            sb(i)%wrapped = self%sb(k)%wrapped
+        end do
+        self%sb_dropped = self%sb_dropped + (self%sb_count - keep)
+        call move_alloc(sb, self%sb)
+        self%sb_limit = max(0, n)
+        self%sb_first = 1
+        self%sb_count = keep
+    end subroutine set_scrollback_limit
+
+    !> Forget the scrollback.
+    subroutine clear_scrollback(self)
+        class(screen_t), intent(inout) :: self
+        integer :: i
+        do i = 1, size(self%sb)
+            if (allocated(self%sb(i)%cells)) deallocate(self%sb(i)%cells)
+        end do
+        self%sb_dropped = self%sb_dropped + self%sb_count
+        self%sb_first = 1
+        self%sb_count = 0
+    end subroutine clear_scrollback
+
+    !> Clear the scrollback and the screen, keeping the cursor's line, which
+    !> moves to the top (what "Clear" does in most terminals).
+    subroutine clear_all(self)
+        class(screen_t), intent(inout) :: self
+        integer :: r
+        call self%clear_scrollback()
+        if (self%row > 1) then
+            call move_alloc(self%lines(self%row)%cells, self%lines(1)%cells)
+            allocate(self%lines(self%row)%cells(self%cols))
+            self%row = 1
+        end if
+        do r = 2, self%rows
+            call blank_line(self, self%lines(r))
+        end do
+        call self%mark_all_dirty()
+    end subroutine clear_all
+
+    !> The ring index of the i-th oldest scrollback line.
+    pure integer function sb_slot(self, i)
+        type(screen_t), intent(in) :: self
+        integer, intent(in) :: i
+        sb_slot = mod(self%sb_first - 1 + i - 1, size(self%sb)) + 1
+    end function sb_slot
+
+    !> Add a copy of `line` (trimmed) to the scrollback.
+    subroutine push_scrollback(self, line)
+        type(screen_t), intent(inout) :: self
+        type(line_t), intent(in) :: line
+        integer :: k, n
+        if (self%sb_limit <= 0) then
+            self%sb_dropped = self%sb_dropped + 1
+            self%sb_pushed = self%sb_pushed + 1
+            return
+        end if
+        if (self%sb_count < self%sb_limit) then
+            self%sb_count = self%sb_count + 1
+            k = sb_slot(self, self%sb_count)
+        else
+            k = self%sb_first
+            self%sb_first = mod(self%sb_first, self%sb_limit) + 1
+            self%sb_dropped = self%sb_dropped + 1
+        end if
+        n = size(line%cells)
+        do while (n > 0)
+            if (.not. is_blank_cell(line%cells(n))) exit
+            n = n - 1
+        end do
+        self%sb(k)%cells = line%cells(1:n)
+        self%sb(k)%wrapped = line%wrapped
+        self%sb_pushed = self%sb_pushed + 1
+    end subroutine push_scrollback
+
+    !> The number of lines in the scrollback.
+    integer function history_count(self)
+        class(screen_t), intent(in) :: self
+        history_count = self%sb_count
+    end function history_count
+
+    ! Lines have ids that stay with their content as it scrolls into the
+    ! scrollback: scrollback line i (1 = oldest) is sb_dropped + i, screen
+    ! row r is sb_dropped + sb_count + r. Selections use them.
+
+    integer(int64) function first_line_id(self)
+        class(screen_t), intent(in) :: self
+        first_line_id = self%sb_dropped + 1
+    end function first_line_id
+
+    integer(int64) function last_line_id(self)
+        class(screen_t), intent(in) :: self
+        last_line_id = self%sb_dropped + self%sb_count + self%rows
+    end function last_line_id
+
+    !> The id of the top line shown when the view is scrolled back `offset` lines.
+    integer(int64) function view_top_id(self, offset)
+        class(screen_t), intent(in) :: self
+        integer, intent(in) :: offset
+        view_top_id = self%sb_dropped + self%sb_count - offset + 1
+    end function view_top_id
+
+    !> The cells of the line with id `id`, padded with blanks to `cols`.
+    !> `ok` is false (and the cells blank) if there is no such line.
+    subroutine line_by_id(self, id, cells, ok, wrapped)
+        class(screen_t), intent(in) :: self
+        integer(int64), intent(in) :: id
+        type(cell_t), intent(out) :: cells(:)
+        logical, intent(out) :: ok
+        logical, intent(out), optional :: wrapped
+        integer(int64) :: i
+        integer :: n, k
+        cells = cell_t()
+        ok = .false.
+        if (present(wrapped)) wrapped = .false.
+        i = id - self%sb_dropped
+        if (i < 1) return
+        if (i <= self%sb_count) then
+            k = sb_slot(self, int(i))
+            if (allocated(self%sb(k)%cells)) then
+                n = min(size(cells), size(self%sb(k)%cells))
+                cells(1:n) = self%sb(k)%cells(1:n)
+            end if
+            if (present(wrapped)) wrapped = self%sb(k)%wrapped
+            ok = .true.
+        else if (i - self%sb_count <= self%rows) then
+            k = int(i - self%sb_count)
+            n = min(size(cells), self%cols)
+            cells(1:n) = self%lines(k)%cells(1:n)
+            if (present(wrapped)) wrapped = self%lines(k)%wrapped
+            ok = .true.
+        end if
+    end subroutine line_by_id
+
+    ! ==================================================================
+    ! reading the screen
+
+    !> The cell at (row, col) of the screen.
+    type(cell_t) function screen_cell(self, row, col)
+        class(screen_t), intent(in) :: self
+        integer, intent(in) :: row, col
+        screen_cell = self%lines(row)%cells(col)
+    end function screen_cell
+
+    !> True for a cell that looks like an untouched one.
+    elemental logical function is_blank_cell(c)
+        type(cell_t), intent(in) :: c
+        is_blank_cell = c%ch == 32 .and. c%bg == COLOR_DEFAULT .and. c%attr == 0 .and. c%mark1 == 0
+    end function is_blank_cell
+
+    !> The text (UTF-8) of cells c1..c2, without trailing blanks.
+    function line_text(self, cells, c1, c2) result(s)
+        class(screen_t), intent(in) :: self
+        type(cell_t), intent(in) :: cells(:)
+        integer, intent(in), optional :: c1, c2
+        character(len=:), allocatable :: s
+        integer :: c, a, b
+        a = 1
+        b = size(cells)
+        if (present(c1)) a = max(1, c1)
+        if (present(c2)) b = min(size(cells), c2)
+        s = ''
+        do c = a, b
+            if (iand(cells(c)%attr, ATTR_WIDE_CONT) /= 0) cycle
+            if (cells(c)%ch == 0) then
+                s = s // ' '
+                cycle
+            end if
+            s = s // utf8_encode(cells(c)%ch)
+            if (cells(c)%mark1 /= 0) s = s // utf8_encode(cells(c)%mark1)
+            if (cells(c)%mark2 /= 0) s = s // utf8_encode(cells(c)%mark2)
+        end do
+        s = trim(s)
+        associate (unused => self%cols)   ! (a type-bound procedure; self is not needed)
+        end associate
+    end function line_text
+
+    !> The text of a screen row, without trailing blanks.
+    function row_text(self, row) result(s)
+        class(screen_t), intent(in) :: self
+        integer, intent(in) :: row
+        character(len=:), allocatable :: s
+        s = self%line_text(self%lines(row)%cells)
+    end function row_text
+
+    !> The whole screen as text, rows separated by LF, trailing empty rows dropped.
+    function screen_text(self) result(s)
+        class(screen_t), intent(in) :: self
+        character(len=:), allocatable :: s
+        integer :: r, last
+        last = 0
+        do r = 1, self%rows
+            if (len(self%row_text(r)) > 0) last = r
+        end do
+        s = ''
+        do r = 1, last
+            s = s // self%row_text(r)
+            if (r < last) s = s // achar(10)
+        end do
+    end function screen_text
+
+    !> The red, green and blue of a COLOR_RGB color.
+    pure subroutine color_rgb_value(color, r, g, b)
+        integer(int32), intent(in) :: color
+        integer, intent(out) :: r, g, b
+        r = iand(ishft(color, -16), 255)
+        g = iand(ishft(color, -8), 255)
+        b = iand(color, 255)
+    end subroutine color_rgb_value
+
+    ! ==================================================================
+    ! editing helpers
+
+    !> An erased cell: blank, with the current background color.
+    pure type(cell_t) function blank_cell(self)
+        type(screen_t), intent(in) :: self
+        blank_cell = cell_t(bg=self%bg)
+    end function blank_cell
+
+    subroutine blank_line(self, line)
+        type(screen_t), intent(in) :: self
+        type(line_t), intent(inout) :: line
+        if (.not. allocated(line%cells)) allocate(line%cells(self%cols))
+        line%cells = blank_cell(self)
+        line%wrapped = .false.
+    end subroutine blank_line
+
+    !> Before cells c1..c2 of a row change: blank the other halves of wide
+    !> characters that the range cuts.
+    subroutine split_wide(self, row, c1, c2)
+        type(screen_t), intent(inout) :: self
+        integer, intent(in) :: row, c1, c2
+        associate (cells => self%lines(row)%cells)
+            if (c1 > 1 .and. c1 <= self%cols) then
+                if (iand(cells(c1)%attr, ATTR_WIDE_CONT) /= 0) cells(c1 - 1) = blank_cell(self)
+            end if
+            if (c2 < self%cols .and. c2 >= 1) then
+                if (iand(cells(c2)%attr, ATTR_WIDE) /= 0) cells(c2 + 1) = blank_cell(self)
+            end if
+        end associate
+    end subroutine split_wide
+
+    !> Erase cells c1..c2 of a row.
+    subroutine erase_cells(self, row, c1, c2)
+        type(screen_t), intent(inout) :: self
+        integer, intent(in) :: row, c1, c2
+        integer :: a, b
+        a = max(1, c1)
+        b = min(self%cols, c2)
+        if (a > b) return
+        call split_wide(self, row, a, b)
+        self%lines(row)%cells(a:b) = blank_cell(self)
+        if (b == self%cols) self%lines(row)%wrapped = .false.
+        self%dirty(row) = .true.
+    end subroutine erase_cells
+
+    !> Scroll rows top..bottom up by n (the top n lines go to the scrollback
+    !> if `save`), blank lines entering at the bottom.
+    subroutine scroll_up(self, top, bottom, n, save)
+        type(screen_t), intent(inout) :: self
+        integer, intent(in) :: top, bottom, n
+        logical, intent(in) :: save
+        type(line_t), allocatable :: tmp(:)
+        integer :: k, r
+        k = min(n, bottom - top + 1)
+        if (k <= 0) return
+        allocate(tmp(k))
+        do r = 1, k
+            if (save) call push_scrollback(self, self%lines(top + r - 1))
+            call move_alloc(self%lines(top + r - 1)%cells, tmp(r)%cells)
+        end do
+        do r = top, bottom - k
+            call move_alloc(self%lines(r + k)%cells, self%lines(r)%cells)
+            self%lines(r)%wrapped = self%lines(r + k)%wrapped
+        end do
+        do r = 1, k
+            call move_alloc(tmp(r)%cells, self%lines(bottom - k + r)%cells)
+            call blank_line(self, self%lines(bottom - k + r))
+        end do
+        self%dirty(top:bottom) = .true.
+    end subroutine scroll_up
+
+    !> Scroll rows top..bottom down by n, blank lines entering at the top.
+    subroutine scroll_down(self, top, bottom, n)
+        type(screen_t), intent(inout) :: self
+        integer, intent(in) :: top, bottom, n
+        type(line_t), allocatable :: tmp(:)
+        integer :: k, r
+        k = min(n, bottom - top + 1)
+        if (k <= 0) return
+        allocate(tmp(k))
+        do r = 1, k
+            call move_alloc(self%lines(bottom - k + r)%cells, tmp(r)%cells)
+        end do
+        do r = bottom, top + k, -1
+            call move_alloc(self%lines(r - k)%cells, self%lines(r)%cells)
+            self%lines(r)%wrapped = self%lines(r - k)%wrapped
+        end do
+        do r = 1, k
+            call move_alloc(tmp(r)%cells, self%lines(top + r - 1)%cells)
+            call blank_line(self, self%lines(top + r - 1))
+        end do
+        self%dirty(top:bottom) = .true.
+    end subroutine scroll_down
+
+    !> Scroll the region up, saving lines when it starts at the top of the main screen.
+    subroutine region_up(self, n)
+        type(screen_t), intent(inout) :: self
+        integer, intent(in) :: n
+        call scroll_up(self, self%top, self%bottom, n, self%top == 1 .and. .not. self%alt)
+    end subroutine region_up
+
+    !> IND / LF: down one line, scrolling at the bottom of the region.
+    subroutine index_down(self)
+        type(screen_t), intent(inout) :: self
+        self%wrap_pending = .false.
+        if (self%row == self%bottom) then
+            call region_up(self, 1)
+        else if (self%row < self%rows) then
+            call move_to(self, self%row + 1, self%col)
+        end if
+    end subroutine index_down
+
+    !> RI: up one line, scrolling at the top of the region.
+    subroutine reverse_index(self)
+        type(screen_t), intent(inout) :: self
+        self%wrap_pending = .false.
+        if (self%row == self%top) then
+            call scroll_down(self, self%top, self%bottom, 1)
+        else if (self%row > 1) then
+            call move_to(self, self%row - 1, self%col)
+        end if
+    end subroutine reverse_index
+
+    !> Move the cursor (absolute screen coordinates, clamped).
+    subroutine move_to(self, row, col)
+        type(screen_t), intent(inout) :: self
+        integer, intent(in) :: row, col
+        self%dirty(self%row) = .true.
+        self%row = min(max(row, 1), self%rows)
+        self%col = min(max(col, 1), self%cols)
+        self%wrap_pending = .false.
+        self%dirty(self%row) = .true.
+    end subroutine move_to
+
+    !> CUP: move to (row, col), relative to the scroll region in origin mode.
+    subroutine cursor_position(self, row, col)
+        type(screen_t), intent(inout) :: self
+        integer, intent(in) :: row, col
+        if (self%origin) then
+            call move_to(self, min(self%top + row - 1, self%bottom), col)
+        else
+            call move_to(self, row, col)
+        end if
+    end subroutine cursor_position
+
+    !> Swap the main and alternate screens.
+    subroutine swap_screens(self)
+        type(screen_t), intent(inout) :: self
+        type(line_t), allocatable :: tmp(:)
+        call move_alloc(self%lines, tmp)
+        call move_alloc(self%other, self%lines)
+        call move_alloc(tmp, self%other)
+        self%alt = .not. self%alt
+        call self%mark_all_dirty()
+    end subroutine swap_screens
+
+    subroutine save_cursor(self)
+        type(screen_t), intent(inout) :: self
+        integer :: k
+        k = merge(1, 0, self%alt)
+        self%saved(k) = saved_cursor_t(self%row, self%col, self%wrap_pending, self%fg, self%bg, self%attr, &
+                                       self%origin, self%g, self%gl)
+    end subroutine save_cursor
+
+    subroutine restore_cursor(self)
+        type(screen_t), intent(inout) :: self
+        integer :: k
+        k = merge(1, 0, self%alt)
+        associate (s => self%saved(k))
+            call move_to(self, s%row, s%col)
+            self%wrap_pending = s%wrap_pending
+            self%fg = s%fg
+            self%bg = s%bg
+            self%attr = s%attr
+            self%origin = s%origin
+            self%g = s%g
+            self%gl = s%gl
+        end associate
+    end subroutine restore_cursor
+
+    !> Switch to (on) or from (off) the alternate screen: modes 47, 1047, 1049.
+    subroutine alt_screen(self, on, mode)
+        type(screen_t), intent(inout) :: self
+        logical, intent(in) :: on
+        integer, intent(in) :: mode
+        integer :: r
+        if (on .eqv. self%alt) return
+        if (on) then
+            if (mode == 1049) call save_cursor(self)
+            call swap_screens(self)
+            if (mode == 1049) then
+                do r = 1, self%rows
+                    call blank_line(self, self%lines(r))
+                end do
+            end if
+        else
+            if (mode == 1047 .or. mode == 1049) then
+                do r = 1, self%rows
+                    call blank_line(self, self%lines(r))
+                end do
+            end if
+            call swap_screens(self)
+            if (mode == 1049) call restore_cursor(self)
+        end if
+    end subroutine alt_screen
+
+    ! ==================================================================
+    ! printing
+
+    !> A character through the current character set.
+    pure integer(int32) function map_charset(set, cp)
+        integer, intent(in) :: set
+        integer(int32), intent(in) :: cp
+        ! DEC Special Graphics for 0x5F..0x7E (line drawing)
+        integer(int32), parameter :: dec(0:31) = [ &
+            int(z'00A0', int32), int(z'25C6', int32), int(z'2592', int32), int(z'2409', int32), &
+            int(z'240C', int32), int(z'240D', int32), int(z'240A', int32), int(z'00B0', int32), &
+            int(z'00B1', int32), int(z'2424', int32), int(z'240B', int32), int(z'2518', int32), &
+            int(z'2510', int32), int(z'250C', int32), int(z'2514', int32), int(z'253C', int32), &
+            int(z'23BA', int32), int(z'23BB', int32), int(z'2500', int32), int(z'23BC', int32), &
+            int(z'23BD', int32), int(z'251C', int32), int(z'2524', int32), int(z'2534', int32), &
+            int(z'252C', int32), int(z'2502', int32), int(z'2264', int32), int(z'2265', int32), &
+            int(z'03C0', int32), int(z'2260', int32), int(z'00A3', int32), int(z'00B7', int32)]
+        map_charset = cp
+        select case (set)
+        case (CS_DEC_GRAPHICS)
+            if (cp >= 95 .and. cp <= 126) map_charset = dec(cp - 95)
+        case (CS_UK)
+            if (cp == 35) map_charset = int(z'00A3', int32)
+        end select
+    end function map_charset
+
+    !> Print a character at the cursor.
+    subroutine screen_print(self, cp)
+        class(screen_t), intent(inout) :: self
+        integer(int32), intent(in) :: cp
+        integer(int32) :: c
+        integer :: w, col, n
+        c = cp
+        if (c < 128) c = map_charset(self%g(self%gl), c)
+        w = char_width(c)
+        if (w == 0) then
+            call add_mark(self, c)
+            return
+        end if
+        if (w < 0) w = 1
+        self%last_char = c
+        if (w > self%cols) return
+
+        if (self%wrap_pending .and. self%autowrap) then
+            self%lines(self%row)%wrapped = .true.
+            call index_down(self)
+            self%col = 1
+        end if
+        self%wrap_pending = .false.
+        if (self%col + w - 1 > self%cols) then            ! a wide character in the last column
+            if (self%autowrap) then
+                call erase_cells(self, self%row, self%col, self%cols)
+                self%lines(self%row)%wrapped = .true.
+                call index_down(self)
+                self%col = 1
+            else
+                self%col = self%cols - w + 1
+            end if
+        end if
+
+        col = self%col
+        associate (cells => self%lines(self%row)%cells)
+            if (self%insert) then
+                n = self%cols - col + 1 - w
+                call split_wide(self, self%row, col, col)
+                if (n > 0) cells(col + w:self%cols) = cells(col:col + n - 1)
+                if (iand(cells(self%cols)%attr, ATTR_WIDE) /= 0) cells(self%cols) = blank_cell(self)
+            end if
+            call split_wide(self, self%row, col, col + w - 1)
+            cells(col) = cell_t(c, self%fg, self%bg, self%attr, 0, 0)
+            if (w == 2) then
+                cells(col)%attr = ior(cells(col)%attr, ATTR_WIDE)
+                cells(col + 1) = cell_t(0, self%fg, self%bg, ior(self%attr, ATTR_WIDE_CONT), 0, 0)
+            end if
+        end associate
+        self%dirty(self%row) = .true.
+
+        if (col + w > self%cols) then
+            self%col = self%cols
+            self%wrap_pending = self%autowrap
+        else
+            self%col = col + w
+        end if
+    end subroutine screen_print
+
+    !> A combining mark: add it to the character before the cursor.
+    subroutine add_mark(self, cp)
+        type(screen_t), intent(inout) :: self
+        integer(int32), intent(in) :: cp
+        integer :: c
+        c = self%col
+        if (.not. self%wrap_pending) c = c - 1
+        if (c < 1) return
+        associate (cell => self%lines(self%row)%cells(c))
+            if (iand(cell%attr, ATTR_WIDE_CONT) /= 0 .and. c > 1) then
+                call put(self%lines(self%row)%cells(c - 1))
+            else
+                call put(cell)
+            end if
+        end associate
+        self%dirty(self%row) = .true.
+    contains
+        subroutine put(cell)
+            type(cell_t), intent(inout) :: cell
+            if (cell%mark1 == 0) then
+                cell%mark1 = cp
+            else if (cell%mark2 == 0) then
+                cell%mark2 = cp
+            end if
+        end subroutine put
+    end subroutine add_mark
+
+    ! ==================================================================
+    ! controls
+
+    subroutine screen_execute(self, code)
+        class(screen_t), intent(inout) :: self
+        integer, intent(in) :: code
+        select case (code)
+        case (7)                                  ! BEL
+            self%bells = self%bells + 1
+        case (8)                                  ! BS
+            if (self%wrap_pending) then
+                self%wrap_pending = .false.
+            else if (self%col > 1) then
+                call move_to(self, self%row, self%col - 1)
+            end if
+        case (9)                                  ! HT
+            call tab_forward(self, 1)
+        case (10, 11, 12)                         ! LF, VT, FF
+            call index_down(self)
+            if (self%newline_mode) self%col = 1
+        case (13)                                 ! CR
+            self%col = 1
+            self%wrap_pending = .false.
+        case (14)                                 ! SO: G1
+            self%gl = 1
+        case (15)                                 ! SI: G0
+            self%gl = 0
+        end select
+    end subroutine screen_execute
+
+    subroutine tab_forward(self, n)
+        type(screen_t), intent(inout) :: self
+        integer, intent(in) :: n
+        integer :: i, c
+        c = self%col
+        do i = 1, n
+            do
+                if (c >= self%cols) exit
+                c = c + 1
+                if (self%tabs(c)) exit
+            end do
+        end do
+        call move_to(self, self%row, c)
+    end subroutine tab_forward
+
+    subroutine tab_backward(self, n)
+        type(screen_t), intent(inout) :: self
+        integer, intent(in) :: n
+        integer :: i, c
+        c = self%col
+        do i = 1, n
+            do
+                if (c <= 1) exit
+                c = c - 1
+                if (self%tabs(c)) exit
+            end do
+        end do
+        call move_to(self, self%row, c)
+    end subroutine tab_backward
+
+    ! ==================================================================
+    ! escape sequences
+
+    subroutine screen_esc(self, intermediates, final)
+        class(screen_t), intent(inout) :: self
+        character(len=*), intent(in) :: intermediates
+        character, intent(in) :: final
+        integer :: r
+        select case (intermediates)
+        case ('')
+            select case (final)
+            case ('7')
+                call save_cursor(self)
+            case ('8')
+                call restore_cursor(self)
+            case ('D')
+                call index_down(self)
+            case ('E')
+                call index_down(self)
+                self%col = 1
+            case ('H')
+                self%tabs(self%col) = .true.
+            case ('M')
+                call reverse_index(self)
+            case ('c')
+                call self%reset()
+            case ('=')
+                self%app_keypad = .true.
+            case ('>')
+                self%app_keypad = .false.
+            end select
+        case ('#')
+            if (final == '8') then                ! DECALN: fill with E
+                do r = 1, self%rows
+                    self%lines(r)%cells = cell_t(ch=69)
+                    self%lines(r)%wrapped = .false.
+                end do
+                self%top = 1
+                self%bottom = self%rows
+                call move_to(self, 1, 1)
+                call self%mark_all_dirty()
+            end if
+        case ('(', ')')
+            r = merge(0, 1, intermediates == '(')
+            select case (final)
+            case ('0')
+                self%g(r) = CS_DEC_GRAPHICS
+            case ('A')
+                self%g(r) = CS_UK
+            case default
+                self%g(r) = CS_ASCII
+            end select
+        end select
+    end subroutine screen_esc
+
+    subroutine screen_osc(self, text)
+        class(screen_t), intent(inout) :: self
+        character(len=*), intent(in) :: text
+        integer :: k, ps, ios
+        k = index(text, ';')
+        if (k <= 1) return
+        read(text(1:k - 1), *, iostat=ios) ps
+        if (ios /= 0) return
+        select case (ps)
+        case (0, 2)
+            self%title = text(k + 1:)
+            self%title_changed = .true.
+        end select
+    end subroutine screen_osc
+
+    !> Append to the response.
+    subroutine reply(self, s)
+        type(screen_t), intent(inout) :: self
+        character(len=*), intent(in) :: s
+        self%response = self%response // s
+    end subroutine reply
+
+    pure function itoa(i) result(s)
+        integer, intent(in) :: i
+        character(len=:), allocatable :: s
+        character(len=16) :: buf
+        write(buf, '(I0)') i
+        s = trim(buf)
+    end function itoa
+
+    subroutine screen_csi(self, prefix, params, intermediates, final)
+        class(screen_t), intent(inout) :: self
+        character, intent(in) :: prefix
+        type(vt_params), intent(in) :: params
+        character(len=*), intent(in) :: intermediates
+        character, intent(in) :: final
+        integer :: n, i, r, c
+        character(len=*), parameter :: ESC = achar(27)
+
+        if (len(intermediates) > 0) then
+            if (intermediates == ' ' .and. final == 'q') then        ! DECSCUSR
+                self%cursor_shape = params%get(1, 0, .false.)
+            else if (intermediates == '!' .and. final == 'p') then   ! DECSTR
+                call soft_reset(self)
+            end if
+            return
+        end if
+
+        if (prefix == '?') then
+            select case (final)
+            case ('h')
+                call set_modes(self, params, .true., .true.)
+            case ('l')
+                call set_modes(self, params, .true., .false.)
+            case ('J')
+                call erase_display(self, params%get(1, 0, .false.))
+            case ('K')
+                call erase_line(self, params%get(1, 0, .false.))
+            case ('n')
+                if (params%get(1, 0) == 6) call reply(self, ESC//'[?'//itoa(report_row(self))//';'// &
+                                                      itoa(self%col)//'R')
+            end select
+            return
+        else if (prefix == '>') then
+            if (final == 'c' .and. params%get(1, 0, .false.) == 0) call reply(self, ESC//'[>1;10;0c')   ! DA2
+            return
+        else if (prefix /= ' ') then
+            return
+        end if
+
+        n = params%get(1, 1)
+        select case (final)
+        case ('@')                                ! ICH
+            call insert_chars(self, n)
+        case ('A')                                ! CUU
+            if (self%row >= self%top) then
+                call move_to(self, max(self%row - n, self%top), self%col)
+            else
+                call move_to(self, self%row - n, self%col)
+            end if
+        case ('B', 'e')                           ! CUD, VPR
+            if (self%row <= self%bottom) then
+                call move_to(self, min(self%row + n, self%bottom), self%col)
+            else
+                call move_to(self, self%row + n, self%col)
+            end if
+        case ('C', 'a')                           ! CUF, HPR
+            call move_to(self, self%row, self%col + n)
+        case ('D')                                ! CUB
+            call move_to(self, self%row, self%col - n)
+        case ('E')                                ! CNL
+            call move_to(self, min(self%row + n, merge(self%bottom, self%rows, self%row <= self%bottom)), 1)
+        case ('F')                                ! CPL
+            call move_to(self, max(self%row - n, merge(self%top, 1, self%row >= self%top)), 1)
+        case ('G', '`')                           ! CHA, HPA
+            call move_to(self, self%row, n)
+        case ('H', 'f')                           ! CUP, HVP
+            call cursor_position(self, params%get(1, 1), params%get(2, 1))
+        case ('I')                                ! CHT
+            call tab_forward(self, n)
+        case ('J')                                ! ED
+            call erase_display(self, params%get(1, 0, .false.))
+        case ('K')                                ! EL
+            call erase_line(self, params%get(1, 0, .false.))
+        case ('L')                                ! IL
+            if (self%row >= self%top .and. self%row <= self%bottom) then
+                call scroll_down(self, self%row, self%bottom, n)
+                call move_to(self, self%row, 1)
+            end if
+        case ('M')                                ! DL
+            if (self%row >= self%top .and. self%row <= self%bottom) then
+                call scroll_up(self, self%row, self%bottom, n, .false.)
+                call move_to(self, self%row, 1)
+            end if
+        case ('P')                                ! DCH
+            call delete_chars(self, n)
+        case ('S')                                ! SU
+            call region_up(self, n)
+        case ('T')                                ! SD (5 parameters: mouse highlight, ignored)
+            if (params%n <= 1) call scroll_down(self, self%top, self%bottom, n)
+        case ('X')                                ! ECH
+            call erase_cells(self, self%row, self%col, self%col + n - 1)
+            self%wrap_pending = .false.
+        case ('Z')                                ! CBT
+            call tab_backward(self, n)
+        case ('b')                                ! REP
+            if (self%last_char /= 0) then
+                do i = 1, min(n, self%rows * self%cols)
+                    call self%vt_print(self%last_char)
+                end do
+            end if
+        case ('c')                                ! DA1: VT220 with ANSI color
+            if (params%get(1, 0, .false.) == 0) call reply(self, ESC//'[?62;22c')
+        case ('d')                                ! VPA
+            if (self%origin) then
+                call move_to(self, min(self%top + n - 1, self%bottom), self%col)
+            else
+                call move_to(self, n, self%col)
+            end if
+        case ('g')                                ! TBC
+            select case (params%get(1, 0, .false.))
+            case (0)
+                self%tabs(self%col) = .false.
+            case (3)
+                self%tabs = .false.
+            end select
+        case ('h')
+            call set_modes(self, params, .false., .true.)
+        case ('l')
+            call set_modes(self, params, .false., .false.)
+        case ('m')
+            call sgr(self, params)
+        case ('n')                                ! DSR
+            select case (params%get(1, 0, .false.))
+            case (5)
+                call reply(self, ESC//'[0n')
+            case (6)
+                call reply(self, ESC//'['//itoa(report_row(self))//';'//itoa(self%col)//'R')
+            end select
+        case ('r')                                ! DECSTBM
+            r = params%get(1, 1)
+            c = min(params%get(2, self%rows), self%rows)
+            if (r < c) then
+                self%top = r
+                self%bottom = c
+                call cursor_position(self, 1, 1)
+            end if
+        case ('s')                                ! SCOSC
+            call save_cursor(self)
+        case ('u')                                ! SCORC
+            call restore_cursor(self)
+        case ('t')                                ! window operations: report the size only
+            if (params%get(1, 0, .false.) == 18) &
+                call reply(self, ESC//'[8;'//itoa(self%rows)//';'//itoa(self%cols)//'t')
+        end select
+    end subroutine screen_csi
+
+    !> The cursor row as DSR reports it (relative to the region in origin mode).
+    integer function report_row(self)
+        type(screen_t), intent(in) :: self
+        report_row = self%row
+        if (self%origin) report_row = self%row - self%top + 1
+    end function report_row
+
+    subroutine soft_reset(self)
+        type(screen_t), intent(inout) :: self
+        self%insert = .false.
+        self%origin = .false.
+        self%autowrap = .true.
+        self%cursor_visible = .true.
+        self%app_cursor = .false.
+        self%app_keypad = .false.
+        self%top = 1
+        self%bottom = self%rows
+        self%fg = COLOR_DEFAULT
+        self%bg = COLOR_DEFAULT
+        self%attr = 0
+        self%g = CS_ASCII
+        self%gl = 0
+        self%saved = saved_cursor_t()
+        self%wrap_pending = .false.
+    end subroutine soft_reset
+
+    subroutine erase_display(self, mode)
+        type(screen_t), intent(inout) :: self
+        integer, intent(in) :: mode
+        integer :: r
+        select case (mode)
+        case (0)
+            call erase_cells(self, self%row, self%col, self%cols)
+            do r = self%row + 1, self%rows
+                call erase_cells(self, r, 1, self%cols)
+            end do
+        case (1)
+            do r = 1, self%row - 1
+                call erase_cells(self, r, 1, self%cols)
+            end do
+            call erase_cells(self, self%row, 1, self%col)
+        case (2)
+            do r = 1, self%rows
+                call erase_cells(self, r, 1, self%cols)
+            end do
+        case (3)
+            call self%clear_scrollback()
+        end select
+        self%wrap_pending = .false.
+    end subroutine erase_display
+
+    subroutine erase_line(self, mode)
+        type(screen_t), intent(inout) :: self
+        integer, intent(in) :: mode
+        select case (mode)
+        case (0)
+            call erase_cells(self, self%row, self%col, self%cols)
+        case (1)
+            call erase_cells(self, self%row, 1, self%col)
+        case (2)
+            call erase_cells(self, self%row, 1, self%cols)
+        end select
+        self%wrap_pending = .false.
+    end subroutine erase_line
+
+    subroutine insert_chars(self, n)
+        type(screen_t), intent(inout) :: self
+        integer, intent(in) :: n
+        integer :: k, c
+        c = self%col
+        k = min(n, self%cols - c + 1)
+        call split_wide(self, self%row, c, c)
+        associate (cells => self%lines(self%row)%cells)
+            if (c + k <= self%cols) cells(c + k:self%cols) = cells(c:self%cols - k)
+            cells(c:c + k - 1) = blank_cell(self)
+            if (iand(cells(self%cols)%attr, ATTR_WIDE) /= 0) cells(self%cols) = blank_cell(self)
+        end associate
+        self%wrap_pending = .false.
+        self%dirty(self%row) = .true.
+    end subroutine insert_chars
+
+    subroutine delete_chars(self, n)
+        type(screen_t), intent(inout) :: self
+        integer, intent(in) :: n
+        integer :: k, c
+        c = self%col
+        k = min(n, self%cols - c + 1)
+        call split_wide(self, self%row, c, c + k - 1)
+        associate (cells => self%lines(self%row)%cells)
+            if (c + k <= self%cols) cells(c:self%cols - k) = cells(c + k:self%cols)
+            cells(self%cols - k + 1:self%cols) = blank_cell(self)
+        end associate
+        self%wrap_pending = .false.
+        self%dirty(self%row) = .true.
+    end subroutine delete_chars
+
+    !> SM/RM (ANSI modes) and DECSET/DECRST (private modes).
+    subroutine set_modes(self, params, private, on)
+        type(screen_t), intent(inout) :: self
+        type(vt_params), intent(in) :: params
+        logical, intent(in) :: private, on
+        integer :: i, m
+        do i = 1, params%n
+            m = params%v(i)
+            if (.not. private) then
+                select case (m)
+                case (4)
+                    self%insert = on
+                case (20)
+                    self%newline_mode = on
+                end select
+                cycle
+            end if
+            select case (m)
+            case (1)
+                self%app_cursor = on
+            case (5)
+                if (self%reverse_video .neqv. on) call self%mark_all_dirty()
+                self%reverse_video = on
+            case (6)
+                self%origin = on
+                call cursor_position(self, 1, 1)
+            case (7)
+                self%autowrap = on
+                if (.not. on) self%wrap_pending = .false.
+            case (25)
+                self%cursor_visible = on
+                self%dirty(self%row) = .true.
+            case (47, 1047, 1049)
+                call alt_screen(self, on, m)
+            case (1048)
+                if (on) then
+                    call save_cursor(self)
+                else
+                    call restore_cursor(self)
+                end if
+            case (1000, 1002, 1003)
+                if (on) then
+                    self%mouse_mode = m
+                else if (self%mouse_mode == m) then
+                    self%mouse_mode = MOUSE_OFF
+                end if
+            case (1004)
+                self%focus_events = on
+            case (1006)
+                self%mouse_sgr = on
+            case (2004)
+                self%bracketed_paste = on
+            case (2026)
+                self%sync_output = on
+            end select
+        end do
+    end subroutine set_modes
+
+    !> SGR: colors and attributes.
+    subroutine sgr(self, params)
+        type(screen_t), intent(inout) :: self
+        type(vt_params), intent(in) :: params
+        integer :: i, p, color, used
+        if (params%n == 0) then
+            self%fg = COLOR_DEFAULT
+            self%bg = COLOR_DEFAULT
+            self%attr = 0
+            return
+        end if
+        i = 1
+        do while (i <= params%n)
+            p = max(0, params%v(i))
+            used = 1
+            select case (p)
+            case (0)
+                self%fg = COLOR_DEFAULT
+                self%bg = COLOR_DEFAULT
+                self%attr = 0
+            case (1)
+                self%attr = ior(self%attr, ATTR_BOLD)
+            case (2)
+                self%attr = ior(self%attr, ATTR_FAINT)
+            case (3)
+                self%attr = ior(self%attr, ATTR_ITALIC)
+            case (4)
+                ! 4:0 is "no underline"; 4:1..4:5 are underline styles
+                if (i < params%n .and. params%sub(i + 1)) then
+                    if (params%v(i + 1) == 0) then
+                        self%attr = iand(self%attr, not(ATTR_UNDERLINE))
+                    else
+                        self%attr = ior(self%attr, ATTR_UNDERLINE)
+                    end if
+                else
+                    self%attr = ior(self%attr, ATTR_UNDERLINE)
+                end if
+            case (5, 6)
+                self%attr = ior(self%attr, ATTR_BLINK)
+            case (7)
+                self%attr = ior(self%attr, ATTR_INVERSE)
+            case (8)
+                self%attr = ior(self%attr, ATTR_INVISIBLE)
+            case (9)
+                self%attr = ior(self%attr, ATTR_STRIKE)
+            case (21)
+                self%attr = ior(self%attr, ATTR_UNDERLINE)
+            case (22)
+                self%attr = iand(self%attr, not(ior(ATTR_BOLD, ATTR_FAINT)))
+            case (23)
+                self%attr = iand(self%attr, not(ATTR_ITALIC))
+            case (24)
+                self%attr = iand(self%attr, not(ATTR_UNDERLINE))
+            case (25)
+                self%attr = iand(self%attr, not(ATTR_BLINK))
+            case (27)
+                self%attr = iand(self%attr, not(ATTR_INVERSE))
+            case (28)
+                self%attr = iand(self%attr, not(ATTR_INVISIBLE))
+            case (29)
+                self%attr = iand(self%attr, not(ATTR_STRIKE))
+            case (30:37)
+                self%fg = p - 30
+            case (38)
+                call extended_color(params, i, color, used)
+                if (color /= -2) self%fg = color
+            case (39)
+                self%fg = COLOR_DEFAULT
+            case (40:47)
+                self%bg = p - 40
+            case (48)
+                call extended_color(params, i, color, used)
+                if (color /= -2) self%bg = color
+            case (49)
+                self%bg = COLOR_DEFAULT
+            case (58)                              ! underline color: parsed, not shown
+                call extended_color(params, i, color, used)
+            case (90:97)
+                self%fg = p - 90 + 8
+            case (100:107)
+                self%bg = p - 100 + 8
+            end select
+            ! skip sub-parameters that belong to this one
+            i = i + used
+            do while (i <= params%n)
+                if (.not. params%sub(i)) exit
+                i = i + 1
+            end do
+        end do
+        self%attr = iand(self%attr, PEN_ATTRS)
+    end subroutine sgr
+
+    !> The color of `38;5;n`, `38;2;r;g;b`, `38:5:n`, `38:2::r:g:b` or
+    !> `38:2:r:g:b` at parameter i: `color` (-2 if malformed) and the number
+    !> of parameters `used` (counting the 38 itself; sub-parameters are
+    !> skipped by the caller).
+    subroutine extended_color(params, i, color, used)
+        type(vt_params), intent(in) :: params
+        integer, intent(in) :: i
+        integer, intent(out) :: color, used
+        integer :: nsub, k, base
+        color = -2
+        used = 1
+        nsub = 0
+        do k = i + 1, params%n
+            if (.not. params%sub(k)) exit
+            nsub = nsub + 1
+        end do
+        if (nsub > 0) then                        ! colon form
+            select case (params%v(i + 1))
+            case (5)
+                if (nsub >= 2) color = idx(params%v(i + 2))
+            case (2)
+                base = i + 2
+                if (nsub >= 5) base = i + 3        ! with a color-space id
+                if (nsub >= 4) color = rgb(params%v(base), params%v(base + 1), params%v(base + 2))
+            end select
+            return
+        end if
+        if (i + 1 > params%n) return              ! semicolon form
+        select case (params%v(i + 1))
+        case (5)
+            if (i + 2 <= params%n) then
+                color = idx(params%v(i + 2))
+                used = 3
+            else
+                used = 2
+            end if
+        case (2)
+            if (i + 4 <= params%n) then
+                color = rgb(params%v(i + 2), params%v(i + 3), params%v(i + 4))
+                used = 5
+            else
+                used = params%n - i + 1
+            end if
+        case default
+            used = 2
+        end select
+    contains
+        integer function idx(v)
+            integer, intent(in) :: v
+            idx = -2
+            if (v >= 0 .and. v <= 255) idx = v
+        end function idx
+        integer function rgb(r, g, b)
+            integer, intent(in) :: r, g, b
+            rgb = COLOR_RGB + ishft(min(max(r, 0), 255), 16) + ishft(min(max(g, 0), 255), 8) + min(max(b, 0), 255)
+        end function rgb
+    end subroutine extended_color
+
+end module fterm_screen

@@ -5,9 +5,35 @@ name = "fterm"
 platforms = ["osx-arm64", "linux-64", "linux-aarch64", "osx-64", "win-64"]
 version = "0.1.0"
 
+# The Qt parts are built with qt-fortran's helper, which supplies the C++ and
+# Qt settings for its shim (it is fetched by fpm into build/dependencies).
 [tasks]
+deps = "fpm build --list"   # fetch the fpm dependencies (qt-fortran)
+build = { cmd = "python build/dependencies/qt-fortran/tools/fpm_qt.py build", depends-on = ["deps"] }
+test = { cmd = "python build/dependencies/qt-fortran/tools/fpm_qt.py test", env = { QT_QPA_PLATFORM = "offscreen" }, depends-on = ["deps"] }
+example = { cmd = "python build/dependencies/qt-fortran/tools/fpm_qt.py run --example terminal", depends-on = ["deps"] }
+gen-width-table = "python tools/gen_width_table.py"
 
 [dependencies]
 gfortran = ">=16.2.0,<16.3"
 fpm = ">=0.14.0,<0.15"
 ford = ">=7.0.13,<8"
+python = "3.13.*"
+qt6-main = ">=6.9,<7"
+
+[target.unix.dependencies]
+pkg-config = ">=0.29.2,<0.30"
+
+# C compiler for src/fterm_pty_c.c and C++ compiler for qt-fortran's shim,
+# matching gfortran (gcc/g++ on Linux, clang/clang++ on macOS)
+[target.osx.dependencies]
+clangxx = "*"
+
+# GL headers included by Qt's OpenGL headers (macOS and Windows have them in the SDK)
+[target.linux.dependencies]
+libgl-devel = "*"
+gxx = ">=16.2.0,<16.3"
+
+# windows: conda-forge Qt is MSVC-built, so qt-fortran's shim is built with clang++ (MSVC target)
+[target.win.dependencies]
+clangxx = "*"

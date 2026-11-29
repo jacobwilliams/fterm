@@ -1,0 +1,1314 @@
+!> QtfTerminal: a Qt widget showing a terminal session.
+!>
+!> It paints the screen, sends the user's keys to the program, selects and
+!> copies text, scrolls back with the wheel, and resizes the terminal with
+!> the widget. Built on qt-fortran's QtfWidget (painting and mouse events)
+!> and a QtfEventFilter (keys, so that Tab reaches the terminal instead of
+!> moving the focus).
+!>
+!>     term = QtfTerminal(parent)
+!>     call term%start('/bin/zsh', [character(len=2) :: '-l'], cwd=project_dir)
+!>     call term%sendText('fpm run'//achar(13))
+!>     call term%titleChanged%connect(on_title, state)
+!>     call term%finished%connect(on_exit, state)        ! exit code
+!>
+!> A QtfTerminal value is a handle: copies refer to the same terminal.
+module fterm_widget
+
+    use iso_fortran_env, only: int32, int64
+    use iso_c_binding, only: c_double, c_long_long, c_intptr_t
+    use qt
+    use fterm_screen
+    use fterm_session, only: session_t
+    use fterm_keys
+    use fterm_utf8, only: utf8_encode
+    use fterm_pty, only: platform, PLATFORM_MACOS, PLATFORM_WINDOWS, PLATFORM_UNIX
+    implicit none
+    private
+
+    integer, parameter :: PAD = 2                  !! pixels around the cells
+    integer, parameter :: BLINK_MS = 530
+    integer, parameter :: EXIT_POLL_MS = 200
+    integer, parameter :: MULTI_CLICK_MS = 400
+
+    ! selection units
+    integer, parameter :: SEL_CHAR = 0, SEL_WORD = 1, SEL_LINE = 2
+
+    !> Everything behind a terminal widget. Slots get a pointer to it, so it
+    !> lives on the heap and does not move.
+    type :: term_state
+        type(QtfWidget) :: w
+        type(QtfEventFilter) :: filter
+        type(session_t) :: session
+        type(QSocketNotifier) :: sn
+        type(QWinEventNotifier) :: wn
+        logical :: have_sn = .false., have_wn = .false.
+        type(QTimer) :: blink_timer, exit_timer
+        type(QSignalString) :: titleChanged
+        type(QSignalInt) :: finished
+        type(QSignal) :: bell
+        logical :: alive = .true.                  !! the widget exists
+
+        ! font and cell size
+        type(QFont) :: fonts(0:3)                  !! regular, bold, italic, bold italic
+        integer :: cell_w = 8, cell_h = 16, ascent = 12
+
+        ! colors (packed 0xRRGGBB)
+        integer :: palette(0:255) = 0
+        integer :: fg_default = 0, bg_default = 0, cursor_color = 0, sel_bg = 0, sel_fg = -1
+
+        ! state
+        logical :: focused = .false., blink_on = .true.
+        integer :: view_offset = 0                 !! lines scrolled back
+        integer(int64) :: last_pushed = 0
+        integer :: wheel_rest = 0                  !! part of a wheel notch not yet used
+        integer :: mouse_down = -1                 !! button being reported to the program (-1: none)
+        integer :: last_mouse_row = 0, last_mouse_col = 0
+
+        ! selection, in line ids (see fterm_screen) and columns
+        logical :: has_sel = .false., selecting = .false.
+        integer :: sel_unit = SEL_CHAR
+        integer(int64) :: anchor_line = 0, cur_line = 0
+        integer :: anchor_col = 0, cur_col = 0
+        integer(int64) :: last_dblclick = -10000
+    end type term_state
+
+    !> A terminal widget (a QtfWidget: put it in layouts like any widget).
+    type, extends(QtfWidget), public :: QtfTerminal
+        type(term_state), pointer :: st => null()
+        type(QSignalString) :: titleChanged        !! The program set the window title (OSC 0/2).
+        type(QSignalInt) :: finished               !! The program exited: its exit code.
+        type(QSignal) :: bell                      !! The program rang the bell.
+    contains
+        procedure :: start => term_start
+        procedure :: sendText => term_sendText
+        procedure :: feed => term_feed
+        procedure :: setColors => term_setColors
+        procedure :: setScrollbackLines => term_setScrollbackLines
+        procedure :: setTerminalFont => term_setTerminalFont
+        procedure :: clear => term_clear
+        procedure :: copy => term_copy
+        procedure :: paste => term_paste
+        procedure :: selectAll => term_selectAll
+        procedure :: selectedText => term_selectedText
+        procedure :: scrollToBottom => term_scrollToBottom
+        procedure :: isRunning => term_isRunning
+        procedure :: exitStatus => term_exitStatus
+        procedure :: terminate => term_terminate
+        procedure :: rows => term_rows
+        procedure :: cols => term_cols
+        procedure :: cellWidth => term_cellWidth
+        procedure :: cellHeight => term_cellHeight
+        procedure :: screenText => term_screenText
+        procedure :: title => term_title
+        procedure :: processOutput => term_processOutput
+    end type QtfTerminal
+
+    !> Constructor: `QtfTerminal([parent])`.
+    interface QtfTerminal
+        module procedure :: qtfterminal_new
+    end interface QtfTerminal
+
+contains
+
+    ! ==================================================================
+    ! construction
+
+    !> A terminal widget (24 x 80 until it is resized), not yet running anything.
+    function qtfterminal_new(parent) result(t)
+        class(QWidget), intent(in), optional :: parent
+        type(QtfTerminal) :: t
+        type(term_state), pointer :: st
+        type(QFont) :: wf
+
+        allocate(st)
+        st%w = QtfWidget(parent)
+        call st%session%init(24, 80, 10000)
+        call default_colors(st)
+
+        wf = st%w%font()
+        call set_font(st, QFontDatabase_fixedFamily(), wf%pointSize)
+
+        call st%w%setCursor(Qt_IBeamCursor)
+        call st%w%setFocusPolicy(Qt_StrongFocus)
+        call st%w%setSizeHint(80 * st%cell_w + 2 * PAD, 24 * st%cell_h + 2 * PAD)
+        call st%w%setMinimumSizeHint(10 * st%cell_w + 2 * PAD, 2 * st%cell_h + 2 * PAD)
+
+        st%titleChanged = QSignalString(st%w)
+        st%finished = QSignalInt(st%w)
+        st%bell = QSignal(st%w)
+
+        call st%w%paintEvent%connect(on_paint, st)
+        call st%w%resizeEvent%connect(on_resize, st)
+        call st%w%mousePressEvent%connect(on_mouse_press, st)
+        call st%w%mouseMoveEvent%connect(on_mouse_move, st)
+        call st%w%mouseReleaseEvent%connect(on_mouse_release, st)
+        call st%w%mouseDoubleClickEvent%connect(on_mouse_double, st)
+        call st%w%wheelEvent%connect(on_wheel, st)
+        call st%w%destroyed%connect(on_destroyed, st)
+
+        st%filter = QtfEventFilter(st%w)
+        call st%filter%keyPressEvent%connect(on_key, st)
+        call st%filter%focusInEvent%connect(on_focus_in, st)
+        call st%filter%focusOutEvent%connect(on_focus_out, st)
+
+        st%blink_timer = QTimer(st%w)
+        call st%blink_timer%timeout%connect(on_blink, st)
+        st%exit_timer = QTimer(st%w)
+        call st%exit_timer%timeout%connect(on_exit_poll, st)
+
+        t%QtfWidget = st%w
+        t%st => st
+        t%titleChanged = st%titleChanged
+        t%finished = st%finished
+        t%bell = st%bell
+    end function qtfterminal_new
+
+    !> xterm-like default colors on a dark background.
+    subroutine default_colors(st)
+        type(term_state), intent(inout) :: st
+        integer, parameter :: base(0:15) = [int(z'000000'), int(z'CD3131'), int(z'0DBC79'), int(z'E5E510'), &
+            int(z'2472C8'), int(z'BC3FBC'), int(z'11A8CD'), int(z'E5E5E5'), int(z'666666'), int(z'F14C4C'), &
+            int(z'23D18B'), int(z'F5F543'), int(z'3B8EEA'), int(z'D670D6'), int(z'29B8DB'), int(z'FFFFFF')]
+        integer, parameter :: level(0:5) = [0, 95, 135, 175, 215, 255]
+        integer :: i, r, g, b, v
+        st%palette(0:15) = base
+        do i = 16, 231
+            r = (i - 16) / 36
+            g = mod((i - 16) / 6, 6)
+            b = mod(i - 16, 6)
+            st%palette(i) = pack_rgb(level(r), level(g), level(b))
+        end do
+        do i = 232, 255
+            v = 8 + 10 * (i - 232)
+            st%palette(i) = pack_rgb(v, v, v)
+        end do
+        st%fg_default = int(z'D4D4D4')
+        st%bg_default = int(z'1E1E1E')
+        st%cursor_color = int(z'D4D4D4')
+        st%sel_bg = int(z'264F78')
+        st%sel_fg = -1
+    end subroutine default_colors
+
+    pure integer function pack_rgb(r, g, b)
+        integer, intent(in) :: r, g, b
+        pack_rgb = ishft(r, 16) + ishft(g, 8) + b
+    end function pack_rgb
+
+    pure type(QColor) function to_qcolor(rgb)
+        integer, intent(in) :: rgb
+        to_qcolor = QColor(iand(ishft(rgb, -16), 255), iand(ishft(rgb, -8), 255), iand(rgb, 255))
+    end function to_qcolor
+
+    pure integer function from_qcolor(c)
+        type(QColor), intent(in) :: c
+        from_qcolor = pack_rgb(c%r, c%g, c%b)
+    end function from_qcolor
+
+    !> Use font `family` at `size` points, and measure the cells.
+    subroutine set_font(st, family, size)
+        type(term_state), intent(inout) :: st
+        character(len=*), intent(in) :: family
+        real(c_double), intent(in) :: size
+        type(QFontMetrics) :: fm
+        real(c_double) :: pt
+        integer :: k
+        pt = size
+        if (pt <= 0) pt = 12.0_c_double
+        do k = 0, 3
+            ! (assigned component by component: no structure constructor with an
+            ! allocatable character component, which upsets gfortran)
+            st%fonts(k)%family = family
+            st%fonts(k)%pointSize = pt
+            st%fonts(k)%bold = k == 1 .or. k == 3
+            st%fonts(k)%italic = k >= 2
+        end do
+        fm = QFontMetrics(st%fonts(0))
+        st%cell_w = max(1, fm%horizontalAdvance('M'))
+        st%cell_h = max(1, fm%height())
+        st%ascent = fm%ascent()
+        call fm%delete()
+    end subroutine set_font
+
+    ! ==================================================================
+    ! the API
+
+    !> Start `program` with `args` (blank-trimmed) in `cwd`, with `env`
+    !> ("NAME=VALUE") added to the environment. `stat` is 0 on success;
+    !> without `stat` a failure is shown on the screen.
+    subroutine term_start(self, program, args, cwd, env, stat)
+        class(QtfTerminal), intent(inout) :: self
+        character(len=*), intent(in) :: program
+        character(len=*), intent(in), optional :: args(:)
+        character(len=*), intent(in), optional :: cwd
+        character(len=*), intent(in), optional :: env(:)
+        integer, intent(out), optional :: stat
+        type(term_state), pointer :: st
+        integer :: s
+        integer(c_intptr_t) :: h
+        if (.not. associated(self%st)) return
+        st => self%st
+        call stop_watching(st)
+        call st%session%start(program, args, cwd, env, s)
+        if (present(stat)) stat = s
+        if (s /= 0) then
+            if (.not. present(stat)) call st%session%feed(achar(13)//achar(10)//achar(27)//'[31mfterm: could not start ' &
+                                                         //program//achar(27)//'[0m'//achar(13)//achar(10))
+            call st%w%update()
+            return
+        end if
+        h = st%session%pty%notify_handle()
+        if (platform() == PLATFORM_WINDOWS) then
+            st%wn = QWinEventNotifier(int(h, c_long_long), st%w)
+            call st%wn%activated%connect(on_output_win, st)
+            st%have_wn = .true.
+        else
+            st%sn = QSocketNotifier(int(h), QSocketNotifier_Read, st%w)
+            call st%sn%activated%connect(on_output, st)
+            st%have_sn = .true.
+        end if
+        call st%exit_timer%start(EXIT_POLL_MS)
+    end subroutine term_start
+
+    !> Send text to the program, as if typed (no translation: use achar(13) for Enter).
+    subroutine term_sendText(self, text)
+        class(QtfTerminal), intent(inout) :: self
+        character(len=*), intent(in) :: text
+        if (.not. associated(self%st)) return
+        call self%st%session%send(text)
+    end subroutine term_sendText
+
+    !> Show output as if the program had written it (without a program, or for tests).
+    subroutine term_feed(self, bytes)
+        class(QtfTerminal), intent(inout) :: self
+        character(len=*), intent(in) :: bytes
+        if (.not. associated(self%st)) return
+        call self%st%session%feed(bytes)
+        call after_output(self%st)
+    end subroutine term_feed
+
+    !> Read the program's pending output now (normally done when it arrives).
+    subroutine term_processOutput(self)
+        class(QtfTerminal), intent(inout) :: self
+        if (.not. associated(self%st)) return
+        call read_output(self%st)
+    end subroutine term_processOutput
+
+    !> Set the colors: `palette` holds the 16 ANSI colors (fewer: only those
+    !> are changed); the others are the default text and background colors,
+    !> the cursor and the selection background.
+    subroutine term_setColors(self, palette, foreground, background, cursor, selection)
+        class(QtfTerminal), intent(inout) :: self
+        type(QColor), intent(in), optional :: palette(:)
+        type(QColor), intent(in), optional :: foreground, background, cursor, selection
+        integer :: i
+        if (.not. associated(self%st)) return
+        associate (st => self%st)
+            if (present(palette)) then
+                do i = 1, min(16, size(palette))
+                    st%palette(i - 1) = from_qcolor(palette(i))
+                end do
+            end if
+            if (present(foreground)) st%fg_default = from_qcolor(foreground)
+            if (present(background)) st%bg_default = from_qcolor(background)
+            if (present(cursor)) then
+                st%cursor_color = from_qcolor(cursor)
+            else if (present(foreground)) then
+                st%cursor_color = st%fg_default
+            end if
+            if (present(selection)) st%sel_bg = from_qcolor(selection)
+            if (st%alive) call st%w%update()
+        end associate
+    end subroutine term_setColors
+
+    !> Keep `n` lines of scrollback (default 10000).
+    subroutine term_setScrollbackLines(self, n)
+        class(QtfTerminal), intent(inout) :: self
+        integer, intent(in) :: n
+        if (.not. associated(self%st)) return
+        call self%st%session%screen%set_scrollback_limit(n)
+        self%st%view_offset = min(self%st%view_offset, self%st%session%screen%sb_count)
+        self%st%has_sel = .false.
+        if (self%st%alive) call self%st%w%update()
+    end subroutine term_setScrollbackLines
+
+    !> Use another font (family '' keeps the current one; size <= 0 keeps it).
+    subroutine term_setTerminalFont(self, family, pointSize)
+        class(QtfTerminal), intent(inout) :: self
+        character(len=*), intent(in), optional :: family
+        real(c_double), intent(in), optional :: pointSize
+        character(len=:), allocatable :: fam
+        real(c_double) :: pt
+        if (.not. associated(self%st)) return
+        associate (st => self%st)
+            fam = st%fonts(0)%family
+            pt = st%fonts(0)%pointSize
+            if (present(family)) then
+                if (len_trim(family) > 0) fam = trim(family)
+            end if
+            if (present(pointSize)) then
+                if (pointSize > 0) pt = pointSize
+            end if
+            call set_font(st, fam, pt)
+            call st%w%setSizeHint(80 * st%cell_w + 2 * PAD, 24 * st%cell_h + 2 * PAD)
+            call st%w%setMinimumSizeHint(10 * st%cell_w + 2 * PAD, 2 * st%cell_h + 2 * PAD)
+            call fit_to_widget(st)
+            call st%w%update()
+        end associate
+    end subroutine term_setTerminalFont
+
+    !> Clear the scrollback and the screen (keeping the cursor's line).
+    subroutine term_clear(self)
+        class(QtfTerminal), intent(inout) :: self
+        if (.not. associated(self%st)) return
+        call self%st%session%screen%clear_all()
+        self%st%view_offset = 0
+        self%st%has_sel = .false.
+        if (self%st%alive) call self%st%w%update()
+    end subroutine term_clear
+
+    !> Copy the selection to the clipboard.
+    subroutine term_copy(self)
+        class(QtfTerminal), intent(inout) :: self
+        type(QClipboard) :: cb
+        if (.not. associated(self%st)) return
+        if (.not. self%st%has_sel) return
+        cb = QGuiApplication_clipboard()
+        call cb%setText(selection_text(self%st))
+    end subroutine term_copy
+
+    !> Paste the clipboard (bracketed if the program asked for it).
+    subroutine term_paste(self)
+        class(QtfTerminal), intent(inout) :: self
+        if (.not. associated(self%st)) return
+        call paste_from(self%st, QClipboard_Clipboard)
+    end subroutine term_paste
+
+    !> Select everything (the scrollback and the screen).
+    subroutine term_selectAll(self)
+        class(QtfTerminal), intent(inout) :: self
+        if (.not. associated(self%st)) return
+        associate (st => self%st, scr => self%st%session%screen)
+            st%has_sel = .true.
+            st%sel_unit = SEL_CHAR
+            st%anchor_line = scr%first_line_id()
+            st%anchor_col = 1
+            st%cur_line = scr%last_line_id()
+            st%cur_col = scr%cols
+            if (st%alive) call st%w%update()
+        end associate
+    end subroutine term_selectAll
+
+    !> The selected text ('' if none).
+    function term_selectedText(self) result(s)
+        class(QtfTerminal), intent(in) :: self
+        character(len=:), allocatable :: s
+        s = ''
+        if (.not. associated(self%st)) return
+        if (self%st%has_sel) s = selection_text(self%st)
+    end function term_selectedText
+
+    !> Show the bottom of the output (leave the scrollback).
+    subroutine term_scrollToBottom(self)
+        class(QtfTerminal), intent(inout) :: self
+        if (.not. associated(self%st)) return
+        self%st%view_offset = 0
+        if (self%st%alive) call self%st%w%update()
+    end subroutine term_scrollToBottom
+
+    !> True while the started program runs.
+    logical function term_isRunning(self)
+        class(QtfTerminal), intent(in) :: self
+        term_isRunning = .false.
+        if (associated(self%st)) term_isRunning = self%st%session%is_running()
+    end function term_isRunning
+
+    !> The program's exit code, once it has finished.
+    integer function term_exitStatus(self)
+        class(QtfTerminal), intent(in) :: self
+        term_exitStatus = 0
+        if (associated(self%st)) term_exitStatus = self%st%session%exit_status
+    end function term_exitStatus
+
+    !> End the program (it gets a hang-up, as when a terminal window closes).
+    subroutine term_terminate(self)
+        class(QtfTerminal), intent(inout) :: self
+        if (.not. associated(self%st)) return
+        call self%st%session%pty%kill()
+    end subroutine term_terminate
+
+    integer function term_rows(self)
+        class(QtfTerminal), intent(in) :: self
+        term_rows = 0
+        if (associated(self%st)) term_rows = self%st%session%screen%rows
+    end function term_rows
+
+    integer function term_cols(self)
+        class(QtfTerminal), intent(in) :: self
+        term_cols = 0
+        if (associated(self%st)) term_cols = self%st%session%screen%cols
+    end function term_cols
+
+    integer function term_cellWidth(self)
+        class(QtfTerminal), intent(in) :: self
+        term_cellWidth = 0
+        if (associated(self%st)) term_cellWidth = self%st%cell_w
+    end function term_cellWidth
+
+    integer function term_cellHeight(self)
+        class(QtfTerminal), intent(in) :: self
+        term_cellHeight = 0
+        if (associated(self%st)) term_cellHeight = self%st%cell_h
+    end function term_cellHeight
+
+    !> The screen's text (rows separated by LF).
+    function term_screenText(self) result(s)
+        class(QtfTerminal), intent(in) :: self
+        character(len=:), allocatable :: s
+        s = ''
+        if (associated(self%st)) s = self%st%session%screen%text()
+    end function term_screenText
+
+    !> The window title the program set.
+    function term_title(self) result(s)
+        class(QtfTerminal), intent(in) :: self
+        character(len=:), allocatable :: s
+        s = ''
+        if (associated(self%st)) s = self%st%session%screen%title
+    end function term_title
+
+    ! ==================================================================
+    ! output
+
+    subroutine stop_watching(st)
+        type(term_state), intent(inout) :: st
+        if (st%have_sn) then
+            call st%sn%setEnabled(.false.)
+            call st%sn%deleteLater()
+            st%have_sn = .false.
+        end if
+        if (st%have_wn) then
+            call st%wn%setEnabled(.false.)
+            call st%wn%deleteLater()
+            st%have_wn = .false.
+        end if
+    end subroutine stop_watching
+
+    !> Read what the program wrote, and show it.
+    subroutine read_output(st)
+        type(term_state), intent(inout) :: st
+        if (st%session%pump()) call after_output(st)
+        if (st%session%pty%closed) then
+            ! the output has ended: stop watching (the descriptor stays readable)
+            if (st%have_sn) call st%sn%setEnabled(.false.)
+            if (st%have_wn) call st%wn%setEnabled(.false.)
+            call check_finished(st)
+        end if
+    end subroutine read_output
+
+    !> After the screen changed: signals, scrollback position, repaint.
+    subroutine after_output(st)
+        type(term_state), intent(inout) :: st
+        integer :: pushed, k
+        associate (scr => st%session%screen)
+            if (scr%title_changed) then
+                scr%title_changed = .false.
+                call st%titleChanged%emit(scr%title)
+            end if
+            if (scr%bells > 0) then
+                do k = 1, min(scr%bells, 1)
+                    call st%bell%emit()
+                end do
+                scr%bells = 0
+            end if
+            ! keep a scrolled-back view on the same lines
+            pushed = int(scr%sb_pushed - st%last_pushed)
+            st%last_pushed = scr%sb_pushed
+            if (st%view_offset > 0) st%view_offset = min(st%view_offset + pushed, scr%sb_count)
+            if (st%alive) then
+                call st%w%setMouseTracking(scr%mouse_mode == MOUSE_ANY)
+                st%blink_on = .true.
+                call st%w%update()
+            end if
+        end associate
+    end subroutine after_output
+
+    subroutine check_finished(st)
+        type(term_state), intent(inout) :: st
+        if (st%session%check_exit()) then
+            call after_output(st)
+            call st%exit_timer%stop()
+            call stop_watching(st)
+            call st%session%close()
+            call st%finished%emit(st%session%exit_status)
+        end if
+    end subroutine check_finished
+
+    subroutine on_output(socket, data)
+        integer, intent(in) :: socket
+        class(*), intent(inout), optional :: data
+        select type (data)
+        type is (term_state)
+            call read_output(data)
+        end select
+    end subroutine on_output
+
+    subroutine on_output_win(data)
+        class(*), intent(inout), optional :: data
+        select type (data)
+        type is (term_state)
+            call read_output(data)
+        end select
+    end subroutine on_output_win
+
+    subroutine on_exit_poll(data)
+        class(*), intent(inout), optional :: data
+        select type (data)
+        type is (term_state)
+            if (data%session%pump()) call after_output(data)
+            call check_finished(data)
+        end select
+    end subroutine on_exit_poll
+
+    subroutine on_destroyed(data)
+        class(*), intent(inout), optional :: data
+        select type (data)
+        type is (term_state)
+            data%alive = .false.
+            data%have_sn = .false.
+            data%have_wn = .false.
+            call data%session%close()
+        end select
+    end subroutine on_destroyed
+
+    ! ==================================================================
+    ! size
+
+    subroutine fit_to_widget(st)
+        type(term_state), intent(inout) :: st
+        integer :: rows, cols
+        cols = max(2, (st%w%width() - 2 * PAD) / st%cell_w)
+        rows = max(1, (st%w%height() - 2 * PAD) / st%cell_h)
+        call st%session%resize(rows, cols)
+        st%view_offset = min(st%view_offset, st%session%screen%sb_count)
+    end subroutine fit_to_widget
+
+    subroutine on_resize(event, data)
+        type(QResizeEvent), intent(in) :: event
+        class(*), intent(inout), optional :: data
+        select type (data)
+        type is (term_state)
+            call fit_to_widget(data)
+            call data%w%update()
+        end select
+    end subroutine on_resize
+
+    ! ==================================================================
+    ! painting
+
+    !> The packed colors a cell is drawn with.
+    subroutine cell_colors(st, c, fg, bg)
+        type(term_state), intent(in) :: st
+        type(cell_t), intent(in) :: c
+        integer, intent(out) :: fg, bg
+        integer :: t, dfg, dbg
+        dfg = st%fg_default
+        dbg = st%bg_default
+        if (st%session%screen%reverse_video) then
+            dfg = st%bg_default
+            dbg = st%fg_default
+        end if
+        fg = resolve(c%fg, dfg)
+        if (iand(c%attr, ATTR_BOLD) /= 0 .and. c%fg >= 0 .and. c%fg < 8) fg = st%palette(c%fg + 8)
+        bg = resolve(c%bg, dbg)
+        if (iand(c%attr, ATTR_INVERSE) /= 0) then
+            t = fg
+            fg = bg
+            bg = t
+        end if
+        if (iand(c%attr, ATTR_FAINT) /= 0) fg = blend(fg, bg)
+        if (iand(c%attr, ATTR_INVISIBLE) /= 0) fg = bg
+    contains
+        integer function resolve(color, default)
+            integer(int32), intent(in) :: color
+            integer, intent(in) :: default
+            integer :: r, g, b
+            if (color == COLOR_DEFAULT) then
+                resolve = default
+            else if (color >= COLOR_RGB) then
+                call color_rgb_value(color, r, g, b)
+                resolve = pack_rgb(r, g, b)
+            else
+                resolve = st%palette(min(max(color, 0), 255))
+            end if
+        end function resolve
+    end subroutine cell_colors
+
+    pure integer function blend(a, b)
+        integer, intent(in) :: a, b
+        blend = pack_rgb((iand(ishft(a, -16), 255) + iand(ishft(b, -16), 255)) / 2, &
+                         (iand(ishft(a, -8), 255) + iand(ishft(b, -8), 255)) / 2, &
+                         (iand(a, 255) + iand(b, 255)) / 2)
+    end function blend
+
+    !> True if column `col` of line `id` is selected.
+    logical function is_selected(st, id, col)
+        type(term_state), intent(in) :: st
+        integer(int64), intent(in) :: id
+        integer, intent(in) :: col
+        integer(int64) :: l1, l2
+        integer :: c1, c2
+        is_selected = .false.
+        if (.not. st%has_sel) return
+        call sel_range(st, l1, c1, l2, c2)
+        if (id < l1 .or. id > l2) return
+        if (id == l1 .and. col < c1) return
+        if (id == l2 .and. col > c2) return
+        is_selected = .true.
+    end function is_selected
+
+    !> The selection, ordered and expanded to its unit (words, lines).
+    subroutine sel_range(st, l1, c1, l2, c2)
+        type(term_state), intent(in) :: st
+        integer(int64), intent(out) :: l1, l2
+        integer, intent(out) :: c1, c2
+        type(cell_t), allocatable :: cells(:)
+        integer :: a, b
+        logical :: ok
+        if (st%anchor_line < st%cur_line .or. (st%anchor_line == st%cur_line .and. st%anchor_col <= st%cur_col)) then
+            l1 = st%anchor_line
+            c1 = st%anchor_col
+            l2 = st%cur_line
+            c2 = st%cur_col
+        else
+            l1 = st%cur_line
+            c1 = st%cur_col
+            l2 = st%anchor_line
+            c2 = st%anchor_col
+        end if
+        select case (st%sel_unit)
+        case (SEL_LINE)
+            c1 = 1
+            c2 = st%session%screen%cols
+        case (SEL_WORD)
+            allocate(cells(st%session%screen%cols))
+            call st%session%screen%line_by_id(l1, cells, ok)
+            call word_at(cells, c1, a, b)
+            c1 = a
+            call st%session%screen%line_by_id(l2, cells, ok)
+            call word_at(cells, c2, a, b)
+            c2 = b
+        end select
+    end subroutine sel_range
+
+    !> The word around column `col` (a, b): letters, digits and path characters.
+    subroutine word_at(cells, col, a, b)
+        type(cell_t), intent(in) :: cells(:)
+        integer, intent(in) :: col
+        integer, intent(out) :: a, b
+        a = min(max(col, 1), size(cells))
+        b = a
+        if (.not. is_word(cells(a))) return
+        do while (a > 1)
+            if (.not. is_word(cells(a - 1))) exit
+            a = a - 1
+        end do
+        do while (b < size(cells))
+            if (.not. is_word(cells(b + 1))) exit
+            b = b + 1
+        end do
+    contains
+        logical function is_word(c)
+            type(cell_t), intent(in) :: c
+            if (iand(c%attr, ATTR_WIDE_CONT) /= 0) then
+                is_word = .true.
+            else if (c%ch > 127) then
+                is_word = .true.
+            else
+                is_word = index('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-./~:+@%#', &
+                                achar(c%ch)) > 0
+            end if
+        end function is_word
+    end subroutine word_at
+
+    subroutine on_paint(painter, data)
+        type(QPainter), intent(inout) :: painter
+        class(*), intent(inout), optional :: data
+        select type (data)
+        type is (term_state)
+            call paint(data, painter)
+        end select
+    end subroutine on_paint
+
+    subroutine paint(st, p)
+        type(term_state), intent(inout) :: st
+        type(QPainter), intent(inout) :: p
+        type(cell_t), allocatable :: cells(:)
+        integer, allocatable :: fgs(:), bgs(:)
+        integer(int64) :: top_id, id, cursor_id
+        integer :: r, c, c0, x, y, cols, rows, cur_font, k, cursor_row, w
+        logical :: ok
+        character(len=:), allocatable :: run
+
+        associate (scr => st%session%screen)
+            rows = scr%rows
+            cols = scr%cols
+            allocate(cells(cols), fgs(cols), bgs(cols))
+            call p%fillRect(0, 0, st%w%width(), st%w%height(), &
+                            to_qcolor(merge(st%fg_default, st%bg_default, scr%reverse_video)))
+            top_id = scr%view_top_id(st%view_offset)
+            cur_font = -1
+
+            do r = 1, rows
+                id = top_id + r - 1
+                call scr%line_by_id(id, cells, ok)
+                if (.not. ok) cycle
+                y = PAD + (r - 1) * st%cell_h
+                do c = 1, cols
+                    call cell_colors(st, cells(c), fgs(c), bgs(c))
+                    if (is_selected(st, id, c)) then
+                        bgs(c) = st%sel_bg
+                        if (st%sel_fg >= 0) fgs(c) = st%sel_fg
+                    end if
+                end do
+                ! a wide character's second cell takes the colors of its first
+                do c = 2, cols
+                    if (iand(cells(c)%attr, ATTR_WIDE_CONT) /= 0) then
+                        fgs(c) = fgs(c - 1)
+                        bgs(c) = bgs(c - 1)
+                    end if
+                end do
+
+                ! backgrounds, in runs
+                c = 1
+                do while (c <= cols)
+                    c0 = c
+                    do while (c < cols)
+                        if (bgs(c + 1) /= bgs(c0)) exit
+                        c = c + 1
+                    end do
+                    if (bgs(c0) /= merge(st%fg_default, st%bg_default, scr%reverse_video)) &
+                        call p%fillRect(PAD + (c0 - 1) * st%cell_w, y, (c - c0 + 1) * st%cell_w, st%cell_h, &
+                                        to_qcolor(bgs(c0)))
+                    c = c + 1
+                end do
+
+                ! text, in runs of ASCII with the same look; other characters one by one
+                c = 1
+                do while (c <= cols)
+                    if (iand(cells(c)%attr, ATTR_WIDE_CONT) /= 0 .or. &
+                        (cells(c)%ch == 32 .and. cells(c)%mark1 == 0) .or. cells(c)%ch == 0) then
+                        call decorate(c, c)
+                        c = c + 1
+                        cycle
+                    end if
+                    k = font_index(cells(c))
+                    if (k /= cur_font) then
+                        call p%setFont(st%fonts(k))
+                        cur_font = k
+                    end if
+                    call p%setPen(to_qcolor(fgs(c)))
+                    x = PAD + (c - 1) * st%cell_w
+                    if (cells(c)%ch < 128 .and. cells(c)%mark1 == 0) then
+                        c0 = c
+                        do while (c < cols)
+                            if (.not. same_run(c0, c + 1)) exit
+                            c = c + 1
+                        end do
+                        run = repeat(' ', c - c0 + 1)
+                        do k = c0, c
+                            run(k - c0 + 1:k - c0 + 1) = achar(cells(k)%ch)
+                        end do
+                        call p%drawText(x, y + st%ascent, run)
+                        call decorate(c0, c)
+                    else
+                        call p%drawText(x, y + st%ascent, cell_string(cells(c)))
+                        call decorate(c, c)
+                    end if
+                    c = c + 1
+                end do
+            end do
+
+            ! the cursor
+            cursor_id = scr%sb_dropped + scr%sb_count + scr%row
+            cursor_row = int(cursor_id - top_id) + 1
+            if (scr%cursor_visible .and. cursor_row >= 1 .and. cursor_row <= rows) then
+                x = PAD + (scr%col - 1) * st%cell_w
+                y = PAD + (cursor_row - 1) * st%cell_h
+                w = st%cell_w
+                if (iand(scr%lines(scr%row)%cells(scr%col)%attr, ATTR_WIDE) /= 0) w = 2 * st%cell_w
+                call p%setPen(to_qcolor(st%cursor_color))
+                if (.not. st%focused) then
+                    call p%drawLine(x, y, x + w - 1, y)
+                    call p%drawLine(x, y + st%cell_h - 1, x + w - 1, y + st%cell_h - 1)
+                    call p%drawLine(x, y, x, y + st%cell_h - 1)
+                    call p%drawLine(x + w - 1, y, x + w - 1, y + st%cell_h - 1)
+                else if (st%blink_on) then
+                    select case (scr%cursor_shape)
+                    case (3, 4)                    ! underline
+                        call p%fillRect(x, y + st%cell_h - 2, w, 2, to_qcolor(st%cursor_color))
+                    case (5, 6)                    ! bar
+                        call p%fillRect(x, y, 2, st%cell_h, to_qcolor(st%cursor_color))
+                    case default                   ! block, with the character in the background color
+                        call p%fillRect(x, y, w, st%cell_h, to_qcolor(st%cursor_color))
+                        associate (cc => scr%lines(scr%row)%cells(scr%col))
+                            if (cc%ch > 32 .and. iand(cc%attr, ATTR_WIDE_CONT) == 0) then
+                                call p%setFont(st%fonts(font_index(cc)))
+                                call p%setPen(to_qcolor(merge(st%fg_default, st%bg_default, scr%reverse_video)))
+                                call p%drawText(x, y + st%ascent, cell_string(cc))
+                            end if
+                        end associate
+                    end select
+                end if
+            end if
+        end associate
+    contains
+        integer function font_index(cell)
+            type(cell_t), intent(in) :: cell
+            font_index = 0
+            if (iand(cell%attr, ATTR_BOLD) /= 0) font_index = 1
+            if (iand(cell%attr, ATTR_ITALIC) /= 0) font_index = font_index + 2
+        end function font_index
+        logical function same_run(a, b)
+            integer, intent(in) :: a, b
+            same_run = cells(b)%ch >= 32 .and. cells(b)%ch < 128 .and. cells(b)%mark1 == 0 .and. &
+                       iand(cells(b)%attr, ATTR_WIDE_CONT) == 0 .and. fgs(b) == fgs(a) .and. &
+                       font_index(cells(b)) == font_index(cells(a)) .and. &
+                       iand(cells(b)%attr, ATTR_UNDERLINE + ATTR_STRIKE) == &
+                       iand(cells(a)%attr, ATTR_UNDERLINE + ATTR_STRIKE)
+        end function same_run
+        !> Underline and strike-through lines under cells a..b.
+        subroutine decorate(a, b)
+            integer, intent(in) :: a, b
+            integer :: x1, x2, yy
+            if (iand(cells(a)%attr, ATTR_UNDERLINE + ATTR_STRIKE) == 0) return
+            x1 = PAD + (a - 1) * st%cell_w
+            x2 = PAD + b * st%cell_w - 1
+            if (iand(cells(a)%attr, ATTR_WIDE) /= 0) x2 = x2 + st%cell_w
+            call p%setPen(to_qcolor(fgs(a)))
+            if (iand(cells(a)%attr, ATTR_UNDERLINE) /= 0) then
+                yy = y + min(st%ascent + 2, st%cell_h - 1)
+                call p%drawLine(x1, yy, x2, yy)
+            end if
+            if (iand(cells(a)%attr, ATTR_STRIKE) /= 0) then
+                yy = y + st%cell_h / 2
+                call p%drawLine(x1, yy, x2, yy)
+            end if
+        end subroutine decorate
+    end subroutine paint
+
+    !> A cell's character and combining marks, as UTF-8.
+    function cell_string(c) result(s)
+        type(cell_t), intent(in) :: c
+        character(len=:), allocatable :: s
+        s = utf8_encode(c%ch)
+        if (c%mark1 /= 0) s = s // utf8_encode(c%mark1)
+        if (c%mark2 /= 0) s = s // utf8_encode(c%mark2)
+    end function cell_string
+
+    ! ==================================================================
+    ! keys and focus
+
+    !> fterm's modifier bits from Qt's. On macOS Qt reports Cmd as Control
+    !> and the Control key as Meta.
+    integer function key_mods(qmods)
+        integer, intent(in) :: qmods
+        key_mods = 0
+        if (iand(qmods, Qt_ShiftModifier) /= 0) key_mods = ior(key_mods, MOD_SHIFT)
+        if (iand(qmods, Qt_AltModifier) /= 0) key_mods = ior(key_mods, MOD_ALT)
+        if (iand(qmods, Qt_KeypadModifier) /= 0) key_mods = ior(key_mods, MOD_KEYPAD)
+        if (platform() == PLATFORM_MACOS) then
+            if (iand(qmods, Qt_MetaModifier) /= 0) key_mods = ior(key_mods, MOD_CTRL)
+            if (iand(qmods, Qt_ControlModifier) /= 0) key_mods = ior(key_mods, MOD_META)
+        else
+            if (iand(qmods, Qt_ControlModifier) /= 0) key_mods = ior(key_mods, MOD_CTRL)
+            if (iand(qmods, Qt_MetaModifier) /= 0) key_mods = ior(key_mods, MOD_META)
+        end if
+    end function key_mods
+
+    subroutine on_key(event, data)
+        type(QKeyEvent), intent(in) :: event
+        class(*), intent(inout), optional :: data
+        select type (data)
+        type is (term_state)
+            call key_press(data, event)
+        end select
+    end subroutine on_key
+
+    subroutine key_press(st, event)
+        type(term_state), intent(inout) :: st
+        type(QKeyEvent), intent(in) :: event
+        integer :: key, mods
+        character(len=:), allocatable :: text, bytes
+        logical :: mac, copy_key, paste_key
+
+        key = event%key()
+        mods = key_mods(event%modifiers())
+        text = event%text()
+        mac = platform() == PLATFORM_MACOS
+
+        ! copy and paste: Cmd+C / Cmd+V on macOS, Ctrl+Shift+C / Ctrl+Shift+V elsewhere
+        if (mac) then
+            copy_key = iand(mods, MOD_META) /= 0 .and. iand(mods, MOD_CTRL) == 0 .and. key == 67
+            paste_key = iand(mods, MOD_META) /= 0 .and. iand(mods, MOD_CTRL) == 0 .and. key == 86
+        else
+            copy_key = iand(mods, MOD_CTRL + MOD_SHIFT) == MOD_CTRL + MOD_SHIFT .and. key == 67
+            paste_key = (iand(mods, MOD_CTRL + MOD_SHIFT) == MOD_CTRL + MOD_SHIFT .and. key == 86) .or. &
+                        (iand(mods, MOD_SHIFT) /= 0 .and. key == KEY_INSERT)
+        end if
+        if (copy_key) then
+            if (st%has_sel) call set_clipboard(st, QClipboard_Clipboard)
+            call event%accept()
+            return
+        end if
+        if (paste_key) then
+            call paste_from(st, QClipboard_Clipboard)
+            call event%accept()
+            return
+        end if
+        ! Shift+PgUp / Shift+PgDn scroll the view
+        if (iand(mods, MOD_SHIFT) /= 0 .and. (key == KEY_PAGEUP .or. key == KEY_PAGEDOWN) .and. &
+            .not. st%session%screen%alt) then
+            if (key == KEY_PAGEUP) then
+                call scroll_view(st, st%session%screen%rows - 1)
+            else
+                call scroll_view(st, -(st%session%screen%rows - 1))
+            end if
+            call event%accept()
+            return
+        end if
+        ! Cmd combinations on macOS belong to the application (menus, shortcuts)
+        if (mac .and. iand(mods, MOD_META) /= 0) return
+        ! macOS: Option types special characters, it is not Meta
+        if (mac .and. iand(mods, MOD_ALT) /= 0 .and. len(text) > 0 .and. key < KEY_ESCAPE) then
+            if (iachar(text(1:1)) >= 32) mods = iand(mods, not(MOD_ALT))
+        end if
+
+        if (is_modifier_key(key)) then
+            call event%accept()
+            return
+        end if
+        associate (scr => st%session%screen)
+            bytes = key_bytes(key, iand(mods, not(MOD_META)), text, scr%app_cursor, scr%app_keypad, scr%newline_mode)
+        end associate
+        if (len(bytes) == 0) return
+        call st%session%send(bytes)
+        st%view_offset = 0
+        st%blink_on = .true.
+        call st%blink_timer%start(BLINK_MS)
+        call st%w%update()
+        call event%accept()
+    end subroutine key_press
+
+    subroutine on_focus_in(reason, data)
+        integer, intent(in) :: reason
+        class(*), intent(inout), optional :: data
+        select type (data)
+        type is (term_state)
+            data%focused = .true.
+            data%blink_on = .true.
+            call data%blink_timer%start(BLINK_MS)
+            if (data%session%screen%focus_events) call data%session%send(achar(27)//'[I')
+            call data%w%update()
+        end select
+    end subroutine on_focus_in
+
+    subroutine on_focus_out(reason, data)
+        integer, intent(in) :: reason
+        class(*), intent(inout), optional :: data
+        select type (data)
+        type is (term_state)
+            data%focused = .false.
+            call data%blink_timer%stop()
+            if (data%session%screen%focus_events) call data%session%send(achar(27)//'[O')
+            call data%w%update()
+        end select
+    end subroutine on_focus_out
+
+    subroutine on_blink(data)
+        class(*), intent(inout), optional :: data
+        select type (data)
+        type is (term_state)
+            data%blink_on = .not. data%blink_on
+            call data%w%update()
+        end select
+    end subroutine on_blink
+
+    ! ==================================================================
+    ! clipboard
+
+    subroutine set_clipboard(st, mode)
+        type(term_state), intent(in) :: st
+        integer, intent(in) :: mode
+        type(QClipboard) :: cb
+        cb = QGuiApplication_clipboard()
+        call cb%setText(selection_text(st), mode)
+    end subroutine set_clipboard
+
+    subroutine paste_from(st, mode)
+        type(term_state), intent(inout) :: st
+        integer, intent(in) :: mode
+        type(QClipboard) :: cb
+        character(len=:), allocatable :: text
+        cb = QGuiApplication_clipboard()
+        text = cb%text(mode)
+        if (len(text) == 0) return
+        call st%session%send(paste_bytes(text, st%session%screen%bracketed_paste))
+        st%view_offset = 0
+        if (st%alive) call st%w%update()
+    end subroutine paste_from
+
+    !> The selected text: lines joined by LF, except where a line wrapped.
+    function selection_text(st) result(s)
+        type(term_state), intent(in) :: st
+        character(len=:), allocatable :: s
+        type(cell_t), allocatable :: cells(:)
+        integer(int64) :: l1, l2, id
+        integer :: c1, c2, a, b
+        logical :: ok, wrapped
+        s = ''
+        if (.not. st%has_sel) return
+        call sel_range(st, l1, c1, l2, c2)
+        allocate(cells(st%session%screen%cols))
+        do id = l1, l2
+            call st%session%screen%line_by_id(id, cells, ok, wrapped)
+            if (.not. ok) cycle
+            a = 1
+            b = size(cells)
+            if (id == l1) a = c1
+            if (id == l2) b = c2
+            s = s // st%session%screen%line_text(cells, a, b)
+            if (id < l2 .and. .not. (wrapped .and. b == size(cells))) s = s // achar(10)
+        end do
+    end function selection_text
+
+    ! ==================================================================
+    ! mouse
+
+    !> The (line id, column) under a widget position, and the screen row.
+    subroutine hit(st, x, y, id, col, row)
+        type(term_state), intent(in) :: st
+        real(c_double), intent(in) :: x, y
+        integer(int64), intent(out) :: id
+        integer, intent(out) :: col, row
+        associate (scr => st%session%screen)
+            col = min(max(int((x - PAD) / st%cell_w) + 1, 1), scr%cols)
+            row = min(max(int((y - PAD) / st%cell_h) + 1, 1), scr%rows)
+            id = scr%view_top_id(st%view_offset) + row - 1
+        end associate
+    end subroutine hit
+
+    !> True if mouse events go to the program (it asked, and Shift is not held).
+    logical function reporting(st, qmods)
+        type(term_state), intent(in) :: st
+        integer, intent(in) :: qmods
+        reporting = st%session%screen%mouse_mode /= MOUSE_OFF .and. iand(qmods, Qt_ShiftModifier) == 0
+    end function reporting
+
+    !> Send a mouse event to the program: `button` 0..2 (left, middle, right),
+    !> 3 for a release in the old encoding, 64/65 for the wheel; `motion` adds 32.
+    subroutine report_mouse(st, button, row, col, qmods, release, motion)
+        type(term_state), intent(inout) :: st
+        integer, intent(in) :: button, row, col, qmods
+        logical, intent(in) :: release, motion
+        integer :: b
+        character(len=16) :: buf
+        b = button
+        if (iand(qmods, Qt_ShiftModifier) /= 0) b = b + 4
+        if (iand(qmods, Qt_AltModifier) /= 0) b = b + 8
+        if (iand(qmods, Qt_ControlModifier) /= 0) b = b + 16
+        if (motion) b = b + 32
+        if (st%session%screen%mouse_sgr) then
+            write(buf, '(I0,";",I0,";",I0)') b, col, row
+            call st%session%send(achar(27)//'[<'//trim(buf)//merge('m', 'M', release))
+        else
+            if (release) b = 3 + (b - button)
+            if (col > 223 .or. row > 223) return
+            call st%session%send(achar(27)//'[M'//achar(32 + b)//achar(32 + col)//achar(32 + row))
+        end if
+    end subroutine report_mouse
+
+    integer function button_code(qbutton)
+        integer, intent(in) :: qbutton
+        select case (qbutton)
+        case (Qt_LeftButton)
+            button_code = 0
+        case (Qt_MiddleButton)
+            button_code = 1
+        case (Qt_RightButton)
+            button_code = 2
+        case default
+            button_code = -1
+        end select
+    end function button_code
+
+    integer(int64) function now_ms()
+        integer(int64) :: count, rate
+        call system_clock(count, rate)
+        now_ms = count * 1000_int64 / max(rate, 1_int64)
+    end function now_ms
+
+    subroutine on_mouse_press(event, data)
+        type(QMouseEvent), intent(in) :: event
+        class(*), intent(inout), optional :: data
+        integer(int64) :: id
+        integer :: col, row, b
+        select type (data)
+        type is (term_state)
+            call hit(data, event%x(), event%y(), id, col, row)
+            if (reporting(data, event%modifiers())) then
+                b = button_code(event%button())
+                if (b >= 0) then
+                    call report_mouse(data, b, row, col, event%modifiers(), .false., .false.)
+                    data%mouse_down = b
+                    data%last_mouse_row = row
+                    data%last_mouse_col = col
+                end if
+                call event%accept()
+                return
+            end if
+            select case (event%button())
+            case (Qt_LeftButton)
+                data%has_sel = .false.
+                data%selecting = .true.
+                data%sel_unit = SEL_CHAR
+                if (now_ms() - data%last_dblclick < MULTI_CLICK_MS) then
+                    data%sel_unit = SEL_LINE            ! a triple click
+                    data%has_sel = .true.
+                end if
+                data%anchor_line = id
+                data%anchor_col = col
+                data%cur_line = id
+                data%cur_col = col
+                call data%w%update()
+            case (Qt_MiddleButton)
+                if (platform() == PLATFORM_UNIX) call paste_from(data, QClipboard_Selection)
+            end select
+            call event%accept()
+        end select
+    end subroutine on_mouse_press
+
+    subroutine on_mouse_double(event, data)
+        type(QMouseEvent), intent(in) :: event
+        class(*), intent(inout), optional :: data
+        integer(int64) :: id
+        integer :: col, row
+        select type (data)
+        type is (term_state)
+            if (reporting(data, event%modifiers())) return
+            if (event%button() /= Qt_LeftButton) return
+            call hit(data, event%x(), event%y(), id, col, row)
+            data%sel_unit = SEL_WORD
+            data%has_sel = .true.
+            data%selecting = .true.
+            data%anchor_line = id
+            data%anchor_col = col
+            data%cur_line = id
+            data%cur_col = col
+            data%last_dblclick = now_ms()
+            call data%w%update()
+            call event%accept()
+        end select
+    end subroutine on_mouse_double
+
+    subroutine on_mouse_move(event, data)
+        type(QMouseEvent), intent(in) :: event
+        class(*), intent(inout), optional :: data
+        integer(int64) :: id
+        integer :: col, row, b
+        select type (data)
+        type is (term_state)
+            call hit(data, event%x(), event%y(), id, col, row)
+            if (reporting(data, event%modifiers()) .and. .not. data%selecting) then
+                associate (mode => data%session%screen%mouse_mode)
+                    if (row == data%last_mouse_row .and. col == data%last_mouse_col) return
+                    if (data%mouse_down >= 0 .and. (mode == MOUSE_DRAG .or. mode == MOUSE_ANY)) then
+                        call report_mouse(data, data%mouse_down, row, col, event%modifiers(), .false., .true.)
+                    else if (data%mouse_down < 0 .and. mode == MOUSE_ANY) then
+                        b = 3                            ! no button
+                        call report_mouse(data, b, row, col, event%modifiers(), .false., .true.)
+                    end if
+                    data%last_mouse_row = row
+                    data%last_mouse_col = col
+                end associate
+                return
+            end if
+            if (.not. data%selecting) return
+            ! drag beyond the top or bottom: scroll
+            if (event%y() < 0) call scroll_view(data, 1)
+            if (event%y() > data%w%height()) call scroll_view(data, -1)
+            call hit(data, event%x(), event%y(), id, col, row)
+            if (id /= data%anchor_line .or. col /= data%anchor_col .or. data%sel_unit /= SEL_CHAR) then
+                data%has_sel = .true.
+            end if
+            data%cur_line = id
+            data%cur_col = col
+            call data%w%update()
+        end select
+    end subroutine on_mouse_move
+
+    subroutine on_mouse_release(event, data)
+        type(QMouseEvent), intent(in) :: event
+        class(*), intent(inout), optional :: data
+        integer(int64) :: id
+        integer :: col, row
+        select type (data)
+        type is (term_state)
+            if (data%mouse_down >= 0 .and. .not. data%selecting) then
+                call hit(data, event%x(), event%y(), id, col, row)
+                call report_mouse(data, data%mouse_down, row, col, event%modifiers(), .true., .false.)
+                data%mouse_down = -1
+                return
+            end if
+            if (data%selecting .and. event%button() == Qt_LeftButton) then
+                data%selecting = .false.
+                ! X11: a selection is also put in the selection clipboard
+                if (data%has_sel .and. platform() == PLATFORM_UNIX) call set_clipboard(data, QClipboard_Selection)
+            end if
+        end select
+    end subroutine on_mouse_release
+
+    !> Scroll the view by n lines (positive: back into the scrollback).
+    subroutine scroll_view(st, n)
+        type(term_state), intent(inout) :: st
+        integer, intent(in) :: n
+        integer :: v
+        v = min(max(st%view_offset + n, 0), st%session%screen%sb_count)
+        if (st%session%screen%alt) v = 0
+        if (v /= st%view_offset) then
+            st%view_offset = v
+            call st%w%update()
+        end if
+    end subroutine scroll_view
+
+    subroutine on_wheel(event, data)
+        type(QWheelEvent), intent(in) :: event
+        class(*), intent(inout), optional :: data
+        integer(int64) :: id
+        integer :: notches, i, col, row
+        character(len=:), allocatable :: arrow
+        select type (data)
+        type is (term_state)
+            data%wheel_rest = data%wheel_rest + event%angleDeltaY()
+            notches = data%wheel_rest / 120
+            data%wheel_rest = data%wheel_rest - notches * 120
+            if (notches == 0) return
+            if (reporting(data, event%modifiers())) then
+                call hit(data, event%x(), event%y(), id, col, row)
+                do i = 1, abs(notches)
+                    call report_mouse(data, merge(64, 65, notches > 0), row, col, event%modifiers(), .false., .false.)
+                end do
+            else if (data%session%screen%alt) then
+                ! full-screen programs (less, vim) scroll with the arrow keys
+                arrow = key_bytes(merge(KEY_UP, KEY_DOWN, notches > 0), 0, '', data%session%screen%app_cursor)
+                do i = 1, 3 * abs(notches)
+                    call data%session%send(arrow)
+                end do
+            else
+                call scroll_view(data, 3 * notches)
+            end if
+            call event%accept()
+        end select
+    end subroutine on_wheel
+
+end module fterm_widget

@@ -1,23 +1,32 @@
 name = "fterm"
+version = "0.1.0"
 author = "Jacob Williams"
 maintainer = "Jacob Williams"
 copyright = "Copyright (C) 2026 Jacob Williams"
 license = "BSD-3-Clause"
 description = "A Fortran terminal library"
 homepage = "https://github.com/jacobwilliams/fterm"
+keywords = ["terminal", "pty", "vt100", "xterm", "qt"]
 
 [build]
 auto-executables = true
 auto-examples = true
 auto-tests = true
 
-# [dependencies]
+[fortran]
+implicit-typing = false
+implicit-external = false
+source-form = "free"
 
-# [dev-dependencies]
-# fplotlib = { git = "https://github.com/fortran-lang/fplotlib" }
+[dependencies]
+qt-fortran = { git = "https://github.com/jacobwilliams/qt-fortran", tag = "0.1.0" }
 
 [library]
 source-dir = "src"
 
 [install]
 library = true
+
+# forkpty is in libutil on Linux (in libSystem on macOS)
+[features]
+default.linux.link-time-flags = "-lutil"
