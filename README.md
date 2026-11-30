@@ -8,6 +8,8 @@ A terminal emulator library for Fortran programs:
 - **`QtfTerminal`** (`fterm_widget`), a Qt widget that shows the screen and sends
   the user's keys back, built on [qt-fortran](https://github.com/jacobwilliams/qt-fortran).
 
+![A macOS window running zsh in QtfTerminal: ls lists the fterm repository in color](media/screenshot.png)
+
 See [PLAN.md](PLAN.md) for the design.
 
 ## Build, test, run
