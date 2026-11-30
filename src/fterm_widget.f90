@@ -245,16 +245,19 @@ contains
         st%sel_fg = -1
     end subroutine default_colors
 
+    !> A color as one integer, 0xRRGGBB.
     pure integer function pack_rgb(r, g, b)
         integer, intent(in) :: r, g, b
         pack_rgb = ishft(r, 16) + ishft(g, 8) + b
     end function pack_rgb
 
+    !> The QColor of a packed 0xRRGGBB color.
     pure type(QColor) function to_qcolor(rgb)
         integer, intent(in) :: rgb
         to_qcolor = QColor(iand(ishft(rgb, -16), 255), iand(ishft(rgb, -8), 255), iand(rgb, 255))
     end function to_qcolor
 
+    !> The packed 0xRRGGBB color of a QColor.
     pure integer function from_qcolor(c)
         type(QColor), intent(in) :: c
         from_qcolor = pack_rgb(c%r, c%g, c%b)
@@ -568,24 +571,28 @@ contains
         call self%st%session%pty%kill()
     end subroutine term_terminate
 
+    !> The number of rows of the terminal.
     integer function term_rows(self)
         class(QtfTerminal), intent(in) :: self
         term_rows = 0
         if (associated(self%st)) term_rows = self%st%session%screen%rows
     end function term_rows
 
+    !> The number of columns of the terminal.
     integer function term_cols(self)
         class(QtfTerminal), intent(in) :: self
         term_cols = 0
         if (associated(self%st)) term_cols = self%st%session%screen%cols
     end function term_cols
 
+    !> The width of a character cell, in pixels.
     integer function term_cellWidth(self)
         class(QtfTerminal), intent(in) :: self
         term_cellWidth = 0
         if (associated(self%st)) term_cellWidth = self%st%cell_w
     end function term_cellWidth
 
+    !> The height of a character cell (a row), in pixels.
     integer function term_cellHeight(self)
         class(QtfTerminal), intent(in) :: self
         term_cellHeight = 0
@@ -611,6 +618,7 @@ contains
     ! ==================================================================
     ! output
 
+    !> Stop watching the pseudo-terminal (its output and its input) and delete the notifiers.
     subroutine stop_watching(st)
         type(term_state), intent(inout) :: st
         if (st%have_sn) then
@@ -701,6 +709,7 @@ contains
         end associate
     end subroutine after_output
 
+    !> If the program has exited: read its last output, stop watching, and emit `finished`.
     subroutine check_finished(st)
         type(term_state), intent(inout) :: st
         if (st%session%check_exit()) then
@@ -712,6 +721,7 @@ contains
         end if
     end subroutine check_finished
 
+    !> QSocketNotifier slot (Unix): the program wrote something.
     subroutine on_output(socket, data)
         integer, intent(in) :: socket
         class(*), intent(inout), optional :: data
@@ -721,6 +731,7 @@ contains
         end select
     end subroutine on_output
 
+    !> QWinEventNotifier slot (Windows): the overlapped read completed.
     subroutine on_output_win(data)
         class(*), intent(inout), optional :: data
         select type (data)
@@ -729,6 +740,7 @@ contains
         end select
     end subroutine on_output_win
 
+    !> Timer slot: read any output and check whether the program has exited.
     subroutine on_exit_poll(data)
         class(*), intent(inout), optional :: data
         select type (data)
@@ -738,6 +750,7 @@ contains
         end select
     end subroutine on_exit_poll
 
+    !> The widget is being destroyed: release the row images and end the program.
     subroutine on_destroyed(data)
         class(*), intent(inout), optional :: data
         select type (data)
@@ -822,6 +835,7 @@ contains
         end select
     end subroutine on_redraw_done
 
+    !> Resize slot: size the terminal to the widget.
     subroutine on_resize(event, data)
         type(QResizeEvent), intent(in) :: event
         class(*), intent(inout), optional :: data
@@ -858,6 +872,7 @@ contains
         if (iand(c%attr, ATTR_FAINT) /= 0) fg = blend(fg, bg)
         if (iand(c%attr, ATTR_INVISIBLE) /= 0) fg = bg
     contains
+        !> A cell color (default, indexed or RGB) as a packed color.
         integer function resolve(color, default)
             integer(int32), intent(in) :: color
             integer, intent(in) :: default
@@ -873,6 +888,7 @@ contains
         end function resolve
     end subroutine cell_colors
 
+    !> The color halfway between two packed colors (for faint text).
     pure integer function blend(a, b)
         integer, intent(in) :: a, b
         blend = pack_rgb((iand(ishft(a, -16), 255) + iand(ishft(b, -16), 255)) / 2, &
@@ -931,6 +947,7 @@ contains
             b = b + 1
         end do
     contains
+        !> True for a character that is part of a word when double-clicking.
         logical function is_word(c)
             type(cell_t), intent(in) :: c
             if (iand(c%attr, ATTR_WIDE_CONT) /= 0) then
@@ -944,6 +961,7 @@ contains
         end function is_word
     end subroutine word_at
 
+    !> Paint slot.
     subroutine on_paint(painter, data)
         type(QPainter), intent(inout) :: painter
         class(*), intent(inout), optional :: data
@@ -1195,6 +1213,7 @@ contains
             c = c + 1
         end do
     contains
+        !> True if cell `b` can be drawn in the same drawText call as cell `a`.
         logical function same_run(a, b)
             integer, intent(in) :: a, b
             same_run = cells(b)%ch >= 32 .and. cells(b)%ch < 128 .and. cells(b)%mark1 == 0 .and. &
@@ -1252,6 +1271,7 @@ contains
         end if
     end function key_mods
 
+    !> Key slot (an event filter, so that Tab reaches the terminal).
     subroutine on_key(event, data)
         type(QKeyEvent), intent(in) :: event
         class(*), intent(inout), optional :: data
@@ -1261,6 +1281,7 @@ contains
         end select
     end subroutine on_key
 
+    !> A key press: copy and paste shortcuts, scrolling the view, or the bytes the key sends to the program.
     subroutine key_press(st, event)
         type(term_state), intent(inout) :: st
         type(QKeyEvent), intent(in) :: event
@@ -1329,6 +1350,7 @@ contains
         call event%accept()
     end subroutine key_press
 
+    !> Focus slot: show the cursor as a block, and tell the program if it asked (mode 1004).
     subroutine on_focus_in(reason, data)
         integer, intent(in) :: reason
         class(*), intent(inout), optional :: data
@@ -1342,6 +1364,7 @@ contains
         end select
     end subroutine on_focus_in
 
+    !> Focus slot: show the cursor as an outline, and tell the program if it asked (mode 1004).
     subroutine on_focus_out(reason, data)
         integer, intent(in) :: reason
         class(*), intent(inout), optional :: data
@@ -1354,6 +1377,7 @@ contains
         end select
     end subroutine on_focus_out
 
+    !> Timer slot: blink the cursor.
     subroutine on_blink(data)
         class(*), intent(inout), optional :: data
         select type (data)
@@ -1366,6 +1390,7 @@ contains
     ! ==================================================================
     ! clipboard
 
+    !> Put the selected text on the clipboard (`mode`: QClipboard_Clipboard or, on X11, QClipboard_Selection).
     subroutine set_clipboard(st, mode)
         type(term_state), intent(in) :: st
         integer, intent(in) :: mode
@@ -1374,6 +1399,7 @@ contains
         call cb%setText(selection_text(st), mode)
     end subroutine set_clipboard
 
+    !> Send the clipboard's text to the program (bracketed if it asked), and show the bottom of the output.
     subroutine paste_from(st, mode)
         type(term_state), intent(inout) :: st
         integer, intent(in) :: mode
@@ -1458,6 +1484,7 @@ contains
         end if
     end subroutine report_mouse
 
+    !> The mouse-report button number of a Qt button (0 left, 1 middle, 2 right; -1 other).
     integer function button_code(qbutton)
         integer, intent(in) :: qbutton
         select case (qbutton)
@@ -1472,12 +1499,14 @@ contains
         end select
     end function button_code
 
+    !> Milliseconds from an arbitrary start (the system clock).
     integer(int64) function now_ms()
         integer(int64) :: count, rate
         call system_clock(count, rate)
         now_ms = count * 1000_int64 / max(rate, 1_int64)
     end function now_ms
 
+    !> Mouse slot: report the press to the program, or start a selection (or paste, with the middle button on Linux).
     subroutine on_mouse_press(event, data)
         type(QMouseEvent), intent(in) :: event
         class(*), intent(inout), optional :: data
@@ -1518,6 +1547,7 @@ contains
         end select
     end subroutine on_mouse_press
 
+    !> Mouse slot: a double click selects a word.
     subroutine on_mouse_double(event, data)
         type(QMouseEvent), intent(in) :: event
         class(*), intent(inout), optional :: data
@@ -1541,6 +1571,7 @@ contains
         end select
     end subroutine on_mouse_double
 
+    !> Mouse slot: report the motion to the program, or extend the selection (scrolling at the edges).
     subroutine on_mouse_move(event, data)
         type(QMouseEvent), intent(in) :: event
         class(*), intent(inout), optional :: data
@@ -1577,6 +1608,7 @@ contains
         end select
     end subroutine on_mouse_move
 
+    !> Mouse slot: report the release, or finish the selection (and, on X11, put it in the selection clipboard).
     subroutine on_mouse_release(event, data)
         type(QMouseEvent), intent(in) :: event
         class(*), intent(inout), optional :: data
@@ -1642,6 +1674,7 @@ contains
         end if
     end subroutine wheel_lines
 
+    !> Wheel slot: scroll the view, or send the program wheel reports or arrow keys, one step at a time.
     subroutine on_wheel(event, data)
         type(QWheelEvent), intent(in) :: event
         class(*), intent(inout), optional :: data

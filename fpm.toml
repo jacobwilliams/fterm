@@ -42,3 +42,33 @@ os.windows.preprocess.cpp.macros = ["FTERM_WINDOWS"]
 
 [profiles]
 default = ["os"]
+
+[extra.ford]
+project = "fterm"
+summary = "A Fortran terminal library"
+project_github = "https://github.com/jacobwilliams/fterm"
+author = "Jacob Williams"
+github = "https://github.com/jacobwilliams"
+predocmark_alt = ">"
+predocmark = "<"
+docmark_alt = ""
+docmark = "!"
+license = "BSD-3"
+src_dir = ["./src"]
+output_dir = "./doc"
+display = ["public", "protected", "private"]
+source = true
+graph = false
+sort = "alpha"
+search = true
+md_extensions = ["markdown.extensions.toc"]
+# src/fterm_pty.F90 needs a platform macro (fpm defines it per OS when building); the docs show the Unix code
+macro = ["FTERM_LINUX"]
+# The front page is the file named on the command line (`ford README.md`, or
+# `pixi run docs`); the settings always come from here. media/ is copied into
+# the docs, so the README's images show on the front page.
+media_dir = "./media"
+# graph_project_maxnodes=1000
+# logo = "./media/logo.svg"
+# (in fpm.toml this is a table, { module = "url" }, not a list as in a ford.md file)
+extra_mods = { iso_fortran_env = "https://gcc.gnu.org/onlinedocs/gfortran/ISO_005fFORTRAN_005fENV.html" }

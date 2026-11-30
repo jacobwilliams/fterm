@@ -38,6 +38,7 @@ contains
                           key == int(z'01001103') .or. key == int(z'01001104')   ! AltGr, Super
     end function is_modifier_key
 
+    !> An integer as text.
     pure function itoa(i) result(s)
         integer, intent(in) :: i
         character(len=:), allocatable :: s
