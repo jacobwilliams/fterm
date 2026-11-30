@@ -14,6 +14,8 @@ program test_pty
     integer :: stat
     character(len=256) :: term_before = '', term_after = ''
     logical :: term_set
+    real :: t0
+    logical :: got
     logical :: done
 
     if (platform() == PLATFORM_WINDOWS) then
@@ -89,9 +91,31 @@ program test_pty
     call check(.not. ses%is_running() .and. ses%exit_status == 0, 'session finished')
     call ses%close()
 
+    ! ---- no deadlock: input sent while the program is busy writing (and
+    ! not reading) is queued, not waited for, and arrives once it reads
+    call ses%init(24, 80)
+    call ses%start('sh', [character(len=120) :: '-c', &
+                   'stty raw -echo; head -c 2000000 /dev/zero | tr "\0" x; head -c 100000 | wc -c'], stat=stat)
+    t0 = wall()
+    do while (index(ses%screen%text(), 'x') == 0 .and. wall() - t0 < 10.0)   ! (raw mode is on)
+        got = ses%pump()
+    end do
+    t0 = wall()
+    call ses%send(repeat('y', 100000))
+    call check(wall() - t0 < 0.5, 'sending to a busy program does not wait')
+    call check(ses%pending(), 'what it cannot take yet is queued')
+    call wait_session(ses, 30.0)
+    call check(index(ses%screen%text(), '100000') > 0 .and. ses%exit_status == 0, &
+               'all the queued input arrived')
+    call ses%close()
+
     call finish('test_pty')
 
 contains
+
+    real function wall()
+        call cpu_or_wall(wall)
+    end function wall
 
     !> Everything the program writes, until it exits (or `timeout` seconds).
     function read_all(p, timeout) result(s)

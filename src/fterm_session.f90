@@ -12,6 +12,7 @@ module fterm_session
     private
 
     integer, parameter, public :: SESSION_PUMP_LIMIT = 1048576   !! bytes per `pump`, so the GUI stays responsive
+    integer, parameter, public :: SESSION_QUEUE_LIMIT = 4194304  !! unsent input kept at most (more is dropped)
 
     !> A program and its screen.
     type, public :: session_t
@@ -21,6 +22,12 @@ module fterm_session
         logical :: finished = .false.     !! the program exited (and its output was read)
         integer :: exit_status = 0
         integer :: told_rows = -1, told_cols = -1   !! the size the program was last given
+        !> Input not yet taken by the program. Writing never waits (a program
+        !> blocked on its output does not read its input: waiting would
+        !> deadlock), so what does not fit waits here, and goes out after
+        !> each read of the program's output, or when the terminal is
+        !> writable again (the widget watches for that while `pending()`).
+        character(len=:), allocatable :: queue
     contains
         procedure :: init => session_init
         procedure :: start => session_start
@@ -29,6 +36,8 @@ module fterm_session
         procedure :: send => session_send
         procedure :: resize => session_resize
         procedure :: notify_size => session_notify_size
+        procedure :: flush => session_flush
+        procedure :: pending => session_pending
         procedure :: check_exit => session_check_exit
         procedure :: is_running => session_is_running
         procedure :: close => session_close
@@ -62,6 +71,7 @@ contains
         self%started = st == 0
         self%told_rows = self%screen%rows
         self%told_cols = self%screen%cols
+        self%queue = ''
         self%finished = .false.
         self%exit_status = 0
     end subroutine session_start
@@ -71,13 +81,8 @@ contains
     subroutine session_feed(self, bytes)
         class(session_t), intent(inout) :: self
         character(len=*), intent(in) :: bytes
-        character(len=:), allocatable :: reply
-        integer :: n
         call self%screen%feed(bytes)
-        if (len(self%screen%response) > 0) then
-            reply = self%screen%take_response()
-            if (self%pty%is_open()) n = self%pty%write(reply)
-        end if
+        if (len(self%screen%response) > 0) call self%send(self%screen%take_response())
     end subroutine session_feed
 
     !> Read and process the program's output that is available now (up to
@@ -88,23 +93,54 @@ contains
         integer :: total
         got = .false.
         total = 0
+        call self%flush()
         do while (self%pty%is_open() .and. .not. self%pty%closed)
             s = self%pty%read()
             if (len(s) == 0) exit
             got = .true.
             call self%feed(s)
+            call self%flush()                 ! reading may have let the program read again
             total = total + len(s)
             if (total >= SESSION_PUMP_LIMIT) exit
         end do
     end function session_pump
 
-    !> Send bytes to the program (keys, paste).
+    !> Send bytes to the program (keys, paste, replies). Never waits: what
+    !> the program does not take now is queued (see `queue`).
     subroutine session_send(self, bytes)
         class(session_t), intent(inout) :: self
         character(len=*), intent(in) :: bytes
-        integer :: n
-        if (self%pty%is_open() .and. .not. self%finished) n = self%pty%write(bytes)
+        if (.not. self%pty%is_open() .or. self%finished) return
+        if (.not. allocated(self%queue)) self%queue = ''
+        if (len(self%queue) + len(bytes) > SESSION_QUEUE_LIMIT) return   ! the program is not reading
+        self%queue = self%queue // bytes
+        call self%flush()
     end subroutine session_send
+
+    !> Write as much of the queued input as the program takes now.
+    subroutine session_flush(self)
+        class(session_t), intent(inout) :: self
+        integer :: n
+        if (.not. allocated(self%queue)) return
+        if (len(self%queue) == 0) return
+        if (.not. self%pty%is_open()) then
+            self%queue = ''
+            return
+        end if
+        n = self%pty%write(self%queue)
+        if (n < 0) then
+            self%queue = ''                   ! the terminal is gone
+        else if (n > 0) then
+            self%queue = self%queue(n + 1:)
+        end if
+    end subroutine session_flush
+
+    !> True while queued input waits for the program.
+    logical function session_pending(self)
+        class(session_t), intent(in) :: self
+        session_pending = .false.
+        if (allocated(self%queue)) session_pending = len(self%queue) > 0
+    end function session_pending
 
     !> Resize the screen and (unless `notify` is false) tell the program.
     !> While a window is being dragged, resize with notify=.false. and call

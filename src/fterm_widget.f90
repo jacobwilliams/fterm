@@ -48,6 +48,8 @@ module fterm_widget
         type(QtfEventFilter) :: filter
         type(session_t) :: session
         type(QSocketNotifier) :: sn
+        type(QSocketNotifier) :: wsn              !! (Unix) the terminal can take queued input again
+        logical :: have_wsn = .false.
         type(QWinEventNotifier) :: wn
         logical :: have_sn = .false., have_wn = .false.
         type(QTimer) :: blink_timer, exit_timer, resize_timer, redraw_timer
@@ -347,6 +349,10 @@ contains
             st%sn = QSocketNotifier(int(h), QSocketNotifier_Read, st%w)
             call st%sn%activated%connect(on_output, st)
             st%have_sn = .true.
+            st%wsn = QSocketNotifier(int(h), QSocketNotifier_Write, st%w)
+            call st%wsn%setEnabled(.false.)        ! only while input is queued
+            call st%wsn%activated%connect(on_writable, st)
+            st%have_wsn = .true.
         end if
         call st%exit_timer%start(EXIT_POLL_MS)
     end subroutine term_start
@@ -356,7 +362,7 @@ contains
         class(QtfTerminal), intent(inout) :: self
         character(len=*), intent(in) :: text
         if (.not. associated(self%st)) return
-        call self%st%session%send(text)
+        call send(self%st, text)
     end subroutine term_sendText
 
     !> Show output as if the program had written it (without a program, or for tests).
@@ -593,7 +599,38 @@ contains
             call st%wn%deleteLater()
             st%have_wn = .false.
         end if
+        if (st%have_wsn) then
+            call st%wsn%setEnabled(.false.)
+            call st%wsn%deleteLater()
+            st%have_wsn = .false.
+        end if
     end subroutine stop_watching
+
+    !> Send bytes to the program. They are queued if it is not reading now;
+    !> then the terminal is watched until it can take them.
+    subroutine send(st, bytes)
+        type(term_state), intent(inout) :: st
+        character(len=*), intent(in) :: bytes
+        call st%session%send(bytes)
+        call watch_writes(st)
+    end subroutine send
+
+    !> Watch for the terminal taking input exactly while input is queued.
+    subroutine watch_writes(st)
+        type(term_state), intent(inout) :: st
+        if (st%have_wsn) call st%wsn%setEnabled(st%session%pending())
+    end subroutine watch_writes
+
+    !> The terminal can take input again: send what is queued.
+    subroutine on_writable(socket, data)
+        integer, intent(in) :: socket
+        class(*), intent(inout), optional :: data
+        select type (data)
+        type is (term_state)
+            call data%session%flush()
+            call watch_writes(data)
+        end select
+    end subroutine on_writable
 
     !> Read what the program wrote, and show it.
     subroutine read_output(st)
@@ -602,6 +639,7 @@ contains
             call after_output(st)
             if (st%awaiting_redraw) call st%redraw_timer%start(REDRAW_QUIET_MS)
         end if
+        call watch_writes(st)                  ! (pump sends queued input too)
         if (st%session%pty%closed) then
             ! the output has ended: stop watching (the descriptor stays readable)
             if (st%have_sn) call st%sn%setEnabled(.false.)
@@ -682,6 +720,7 @@ contains
             data%alive = .false.
             data%have_sn = .false.
             data%have_wn = .false.
+            data%have_wsn = .false.
             call data%session%close()
         end select
     end subroutine on_destroyed
@@ -1163,7 +1202,7 @@ contains
             bytes = key_bytes(key, iand(mods, not(MOD_META)), text, scr%app_cursor, scr%app_keypad, scr%newline_mode)
         end associate
         if (len(bytes) == 0) return
-        call st%session%send(bytes)
+        call send(st, bytes)
         if (st%view_offset /= 0) then
             st%view_offset = 0
             call update_bar(st)
@@ -1182,7 +1221,7 @@ contains
             data%focused = .true.
             data%blink_on = .true.
             call data%blink_timer%start(BLINK_MS)
-            if (data%session%screen%focus_events) call data%session%send(achar(27)//'[I')
+            if (data%session%screen%focus_events) call send(data, achar(27)//'[I')
             call data%w%update()
         end select
     end subroutine on_focus_in
@@ -1194,7 +1233,7 @@ contains
         type is (term_state)
             data%focused = .false.
             call data%blink_timer%stop()
-            if (data%session%screen%focus_events) call data%session%send(achar(27)//'[O')
+            if (data%session%screen%focus_events) call send(data, achar(27)//'[O')
             call data%w%update()
         end select
     end subroutine on_focus_out
@@ -1227,7 +1266,7 @@ contains
         cb = QGuiApplication_clipboard()
         text = cb%text(mode)
         if (len(text) == 0) return
-        call st%session%send(paste_bytes(text, st%session%screen%bracketed_paste))
+        call send(st, paste_bytes(text, st%session%screen%bracketed_paste))
         st%view_offset = 0
         call update_bar(st)
         if (st%alive) call st%w%update()
@@ -1295,11 +1334,11 @@ contains
         if (motion) b = b + 32
         if (st%session%screen%mouse_sgr) then
             write(buf, '(I0,";",I0,";",I0)') b, col, row
-            call st%session%send(achar(27)//'[<'//trim(buf)//merge('m', 'M', release))
+            call send(st, achar(27)//'[<'//trim(buf)//merge('m', 'M', release))
         else
             if (release) b = 3 + (b - button)
             if (col > 223 .or. row > 223) return
-            call st%session%send(achar(27)//'[M'//achar(32 + b)//achar(32 + col)//achar(32 + row))
+            call send(st, achar(27)//'[M'//achar(32 + b)//achar(32 + col)//achar(32 + row))
         end if
     end subroutine report_mouse
 
@@ -1509,7 +1548,7 @@ contains
                 ! full-screen programs (less, vim) scroll with the arrow keys
                 arrow = key_bytes(merge(KEY_UP, KEY_DOWN, lines > 0), 0, '', data%session%screen%app_cursor)
                 do i = 1, abs(lines)
-                    call data%session%send(arrow)
+                    call send(data, arrow)
                 end do
             else
                 call scroll_view(data, lines)

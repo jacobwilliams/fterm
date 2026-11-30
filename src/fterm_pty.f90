@@ -764,16 +764,20 @@ contains
         end do
     end function pty_read
 
-    !> Send bytes to the program (keys, pasted text, replies to queries).
-    !> Returns the number written (-1 on failure). If the program is not
-    !> reading, it waits briefly (up to 0.2 s) and gives up.
+    !> Send bytes to the program (keys, pasted text, replies to queries),
+    !> without waiting: returns the number written, which is fewer (maybe 0)
+    !> when the terminal's input buffer is full, or -1 on failure.
+    !>
+    !> It must not wait for the program to read: a program that is blocked
+    !> writing its output (because the terminal is not reading it) does not
+    !> read its input either, so waiting here would deadlock. The caller
+    !> keeps what was not written and sends it later (session_t queues it).
     integer function pty_write(self, bytes) result(done)
         class(pty_t), intent(inout) :: self
         character(len=*), intent(in) :: bytes
         character(kind=c_char), allocatable :: buf(:)
         integer(c_long) :: n
-        integer :: i, spins
-        integer(c_int) :: r
+        integer :: i
         done = -1
         if (.not. self%is_open()) return
         done = 0
@@ -782,7 +786,6 @@ contains
         do i = 1, len(bytes)
             buf(i) = bytes(i:i)
         end do
-        spins = 0
         do while (done < len(bytes))
             n = c_write(self%fd, buf(done + 1:), int(len(bytes) - done, c_size_t))
             if (n > 0) then
@@ -790,9 +793,7 @@ contains
             else if (n < 0 .and. fterm_errno() == EINTR) then
                 cycle
             else if (n < 0 .and. fterm_errno() == EAGAIN) then
-                spins = spins + 1
-                if (spins > 200) exit
-                r = c_usleep(1000_c_int)
+                exit                                ! full: the rest later
             else
                 if (done == 0) done = -1
                 exit
