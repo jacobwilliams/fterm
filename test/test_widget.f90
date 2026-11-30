@@ -100,6 +100,21 @@ program test_widget
     call check(c%r == 30 .and. c%g == 30 .and. c%b == 30, 'default background')
     call check(any_pixel_green(5, 3), 'green text (SGR 38;2)')
 
+    ! ---- painted rows are cached: changes must still show
+    call term%feed(ESC//'7'//CSI//'1;1H'//CSI//'42m  '//CSI//'0m'//ESC//'8')   ! red -> green, same row
+    call settle()
+    c = pixel(1, 1)
+    call check(c%g == 188 .and. c%r == 13, 'a changed row is painted again')
+    call term%setColors(background=QColor(0, 0, 80))
+    call settle()
+    c = pixel(1, 8)
+    call check(c%r == 0 .and. c%g == 0 .and. c%b == 80, 'new colors repaint the cached rows')
+    call term%setColors(background=QColor(30, 30, 30))
+    call term%selectAll()
+    call settle()
+    c = pixel(3, 8)
+    call check(c%r == 38 .and. c%g == 79 .and. c%b == 120, 'a selection repaints the cached rows')
+
     ! ---- the cursor: a block when focused
     call term%setFocus()
     call settle()

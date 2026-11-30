@@ -16,7 +16,7 @@
 module fterm_widget
 
     use iso_fortran_env, only: int32, int64
-    use iso_c_binding, only: c_double, c_long_long, c_intptr_t
+    use iso_c_binding, only: c_double, c_long_long, c_intptr_t, c_associated
     use qt
     use fterm_screen
     use fterm_session, only: session_t
@@ -40,6 +40,16 @@ module fterm_widget
 
     ! selection units
     integer, parameter :: SEL_CHAR = 0, SEL_WORD = 1, SEL_LINE = 2
+
+    !> One painted row: its image, and what it was drawn from.
+    type :: row_image_t
+        type(QImage) :: img
+        integer(int64) :: id = -1                  !! the line's id
+        integer :: stamp = -1                      !! term_state%cache_stamp when drawn
+        logical :: reverse = .false.               !! reverse video (DECSCNM) when drawn
+        integer :: sel1 = 1, sel2 = 0              !! the selected columns when drawn
+        type(cell_t), allocatable :: cells(:)
+    end type row_image_t
 
     !> Everything behind a terminal widget. Slots get a pointer to it, so it
     !> lives on the heap and does not move.
@@ -89,6 +99,12 @@ module fterm_widget
         integer(int64) :: anchor_line = 0, cur_line = 0
         integer :: anchor_col = 0, cur_col = 0
         integer(int64) :: last_dblclick = -10000
+
+        ! painted rows, kept as images (see paint)
+        type(row_image_t), allocatable :: cache(:)
+        integer :: cache_stamp = 0                 !! bumped when colors or the font change
+        integer :: cache_cols = 0, cache_cell_w = 0, cache_cell_h = 0
+        real(c_double) :: cache_dpr = 0
     end type term_state
 
     !> A terminal widget (a QtfWidget: put it in layouts like any widget).
@@ -256,6 +272,7 @@ contains
             st%fonts(k)%bold = k == 1 .or. k == 3
             st%fonts(k)%italic = k >= 2
         end do
+        st%cache_stamp = st%cache_stamp + 1       ! the painted rows are out of date
         fm = QFontMetrics(st%fonts(0))
         st%cell_w = max(1, fm%horizontalAdvance('M'))
         ! advances are fractional (and horizontalAdvance rounds them): if 64
@@ -404,6 +421,7 @@ contains
                 st%cursor_color = st%fg_default
             end if
             if (present(selection)) st%sel_bg = from_qcolor(selection)
+            st%cache_stamp = st%cache_stamp + 1
             if (st%alive) call st%w%update()
         end associate
     end subroutine term_setColors
@@ -718,6 +736,7 @@ contains
         select type (data)
         type is (term_state)
             data%alive = .false.
+            call clear_row_cache(data)
             data%have_sn = .false.
             data%have_wn = .false.
             data%have_wsn = .false.
@@ -854,22 +873,6 @@ contains
                          (iand(a, 255) + iand(b, 255)) / 2)
     end function blend
 
-    !> True if column `col` of line `id` is selected.
-    logical function is_selected(st, id, col)
-        type(term_state), intent(in) :: st
-        integer(int64), intent(in) :: id
-        integer, intent(in) :: col
-        integer(int64) :: l1, l2
-        integer :: c1, c2
-        is_selected = .false.
-        if (.not. st%has_sel) return
-        call sel_range(st, l1, c1, l2, c2)
-        if (id < l1 .or. id > l2) return
-        if (id == l1 .and. col < c1) return
-        if (id == l2 .and. col > c2) return
-        is_selected = .true.
-    end function is_selected
-
     !> The selection, ordered and expanded to its unit (words, lines).
     subroutine sel_range(st, l1, c1, l2, c2)
         type(term_state), intent(in) :: st
@@ -943,100 +946,118 @@ contains
         end select
     end subroutine on_paint
 
+    !> The selected columns of line `id` (c1 > c2 if none).
+    subroutine row_selection(st, id, c1, c2)
+        type(term_state), intent(in) :: st
+        integer(int64), intent(in) :: id
+        integer, intent(out) :: c1, c2
+        integer(int64) :: l1, l2
+        integer :: a, b
+        c1 = 1
+        c2 = 0
+        if (.not. st%has_sel) return
+        call sel_range(st, l1, a, l2, b)
+        if (id < l1 .or. id > l2) return
+        c1 = 1
+        c2 = st%session%screen%cols
+        if (id == l1) c1 = a
+        if (id == l2) c2 = b
+    end subroutine row_selection
+
+    !> Forget the cached row images (they are drawn again when next shown).
+    subroutine clear_row_cache(st)
+        type(term_state), intent(inout) :: st
+        integer :: k
+        if (.not. allocated(st%cache)) return
+        do k = 1, size(st%cache)
+            if (c_associated(st%cache(k)%img%ptr)) call st%cache(k)%img%delete()
+        end do
+        deallocate(st%cache)
+    end subroutine clear_row_cache
+
+    !> Paint the terminal. Each row is drawn once into an image and kept, keyed
+    !> by its line id (which stays with the line as it scrolls): a frame
+    !> draws text only for the rows whose cells, selection or look changed,
+    !> and copies the others. The cursor is drawn on top, every frame.
+    !>
+    !> Slot `mod(id, rows) + 1` holds line `id`: the rows shown have
+    !> consecutive ids, so they never share a slot, and a line scrolling in
+    !> takes the slot of one that scrolled out. Images are made at the
+    !> screen's pixel ratio (2 on Retina displays), so text stays sharp.
     subroutine paint(st, p)
         type(term_state), intent(inout) :: st
         type(QPainter), intent(inout) :: p
         type(cell_t), allocatable :: cells(:)
-        integer, allocatable :: fgs(:), bgs(:)
+        type(QPainter) :: ip
         integer(int64) :: top_id, id, cursor_id
-        integer :: r, c, c0, x, y, cols, rows, cur_font, k, cursor_row, w
-        logical :: ok
-        character(len=:), allocatable :: run
+        integer :: r, k, x, y, cols, rows, cursor_row, w, sel1, sel2, bg, width_px, height_px, cw
+        real(c_double) :: dpr
+        logical :: ok, fresh
 
         associate (scr => st%session%screen)
             rows = scr%rows
             cols = scr%cols
-            allocate(cells(cols), fgs(cols), bgs(cols))
-            call p%fillRect(0, 0, st%w%width(), st%w%height(), &
-                            to_qcolor(merge(st%fg_default, st%bg_default, scr%reverse_video)))
-            top_id = scr%view_top_id(st%view_offset)
-            cur_font = -1
+            bg = merge(st%fg_default, st%bg_default, scr%reverse_video)
+            dpr = max(1.0_c_double, st%w%devicePixelRatio())
+            width_px = cols * st%cell_w
+            height_px = st%cell_h
 
+            ! a new size, font or pixel ratio: new images
+            if (allocated(st%cache)) then
+                if (size(st%cache) /= rows .or. st%cache_cols /= cols .or. st%cache_cell_w /= st%cell_w .or. &
+                    st%cache_cell_h /= st%cell_h .or. st%cache_dpr /= dpr) call clear_row_cache(st)
+            end if
+            if (.not. allocated(st%cache)) then
+                allocate(st%cache(rows))
+                st%cache_cols = cols
+                st%cache_cell_w = st%cell_w
+                st%cache_cell_h = st%cell_h
+                st%cache_dpr = dpr
+            end if
+
+            ! the margins (the rows cover the rest)
+            cw = st%w%width()
+            call p%fillRect(0, 0, cw, PAD, to_qcolor(bg))
+            call p%fillRect(0, PAD, PAD, rows * st%cell_h, to_qcolor(bg))
+            call p%fillRect(PAD + width_px, PAD, max(0, cw - PAD - width_px), rows * st%cell_h, to_qcolor(bg))
+            call p%fillRect(0, PAD + rows * st%cell_h, cw, max(0, st%w%height() - PAD - rows * st%cell_h), &
+                            to_qcolor(bg))
+
+            allocate(cells(cols))
+            top_id = scr%view_top_id(st%view_offset)
             do r = 1, rows
                 id = top_id + r - 1
-                call scr%line_by_id(id, cells, ok)
-                if (.not. ok) cycle
                 y = PAD + (r - 1) * st%cell_h
-                do c = 1, cols
-                    call cell_colors(st, cells(c), fgs(c), bgs(c))
-                    if (is_selected(st, id, c)) then
-                        bgs(c) = st%sel_bg
-                        if (st%sel_fg >= 0) fgs(c) = st%sel_fg
+                call scr%line_by_id(id, cells, ok)
+                if (.not. ok) then
+                    call p%fillRect(PAD, y, width_px, height_px, to_qcolor(bg))
+                    cycle
+                end if
+                call row_selection(st, id, sel1, sel2)
+                k = int(modulo(id, int(rows, int64))) + 1
+                associate (e => st%cache(k))
+                    fresh = c_associated(e%img%ptr) .and. e%id == id .and. e%stamp == st%cache_stamp .and. &
+                            (e%reverse .eqv. scr%reverse_video) .and. e%sel1 == sel1 .and. e%sel2 == sel2
+                    if (fresh) fresh = all(e%cells%ch == cells%ch) .and. all(e%cells%attr == cells%attr) .and. &
+                                       all(e%cells%fg == cells%fg) .and. all(e%cells%bg == cells%bg) .and. &
+                                       all(e%cells%mark1 == cells%mark1) .and. all(e%cells%mark2 == cells%mark2)
+                    if (.not. fresh) then
+                        if (.not. c_associated(e%img%ptr)) &
+                            e%img = QImage(max(1, nint(width_px * dpr)), max(1, nint(height_px * dpr)))
+                        call e%img%fill(to_qcolor(bg))
+                        ip = QPainter(e%img)
+                        call ip%scale(dpr, dpr)
+                        call draw_row(st, ip, cells, sel1, sel2, 0, 0)
+                        call ip%end()
+                        e%id = id
+                        e%stamp = st%cache_stamp
+                        e%reverse = scr%reverse_video
+                        e%sel1 = sel1
+                        e%sel2 = sel2
+                        e%cells = cells
                     end if
-                end do
-                ! a wide character's second cell takes the colors of its first
-                do c = 2, cols
-                    if (iand(cells(c)%attr, ATTR_WIDE_CONT) /= 0) then
-                        fgs(c) = fgs(c - 1)
-                        bgs(c) = bgs(c - 1)
-                    end if
-                end do
-
-                ! backgrounds, in runs
-                c = 1
-                do while (c <= cols)
-                    c0 = c
-                    do while (c < cols)
-                        if (bgs(c + 1) /= bgs(c0)) exit
-                        c = c + 1
-                    end do
-                    if (bgs(c0) /= merge(st%fg_default, st%bg_default, scr%reverse_video)) &
-                        call p%fillRect(PAD + (c0 - 1) * st%cell_w, y, (c - c0 + 1) * st%cell_w, st%cell_h, &
-                                        to_qcolor(bgs(c0)))
-                    c = c + 1
-                end do
-
-                ! text, in runs of ASCII with the same look; other characters one by one
-                c = 1
-                do while (c <= cols)
-                    if (iand(cells(c)%attr, ATTR_WIDE_CONT) /= 0 .or. &
-                        (cells(c)%ch == 32 .and. cells(c)%mark1 == 0) .or. cells(c)%ch == 0) then
-                        call decorate(c, c)
-                        c = c + 1
-                        cycle
-                    end if
-                    k = font_index(cells(c))
-                    if (k /= cur_font) then
-                        call p%setFont(st%fonts(k))
-                        cur_font = k
-                    end if
-                    call p%setPen(to_qcolor(fgs(c)))
-                    x = PAD + (c - 1) * st%cell_w
-                    if (cells(c)%ch < 128 .and. cells(c)%mark1 == 0) then
-                        c0 = c
-                        do while (c < cols)
-                            if (.not. same_run(c0, c + 1)) exit
-                            c = c + 1
-                        end do
-                        if (st%exact_runs) then
-                            run = repeat(' ', c - c0 + 1)
-                            do k = c0, c
-                                run(k - c0 + 1:k - c0 + 1) = achar(cells(k)%ch)
-                            end do
-                            call p%drawText(x, y + st%ascent, run)
-                        else
-                            do k = c0, c
-                                if (cells(k)%ch /= 32) &
-                                    call p%drawText(PAD + (k - 1) * st%cell_w, y + st%ascent, achar(cells(k)%ch))
-                            end do
-                        end if
-                        call decorate(c0, c)
-                    else
-                        call p%drawText(x, y + st%ascent, cell_string(cells(c)))
-                        call decorate(c, c)
-                    end if
-                    c = c + 1
-                end do
+                    call p%drawImage(PAD, y, width_px, height_px, e%img)
+                end associate
             end do
 
             ! the cursor
@@ -1064,7 +1085,7 @@ contains
                         associate (cc => scr%lines(scr%row)%cells(scr%col))
                             if (cc%ch > 32 .and. iand(cc%attr, ATTR_WIDE_CONT) == 0) then
                                 call p%setFont(st%fonts(font_index(cc)))
-                                call p%setPen(to_qcolor(merge(st%fg_default, st%bg_default, scr%reverse_video)))
+                                call p%setPen(to_qcolor(bg))
                                 call p%drawText(x, y + st%ascent, cell_string(cc))
                             end if
                         end associate
@@ -1072,13 +1093,101 @@ contains
                 end if
             end if
         end associate
+    end subroutine paint
+
+    !> The font for a cell: 0 regular, 1 bold, 2 italic, 3 bold italic.
+    pure integer function font_index(cell)
+        type(cell_t), intent(in) :: cell
+        font_index = 0
+        if (iand(cell%attr, ATTR_BOLD) /= 0) font_index = 1
+        if (iand(cell%attr, ATTR_ITALIC) /= 0) font_index = font_index + 2
+    end function font_index
+
+    !> Draw one line of cells with painter `p`, its top-left corner at
+    !> (x0, y0); columns sel1..sel2 are selected. The background is assumed
+    !> filled with the default color already.
+    subroutine draw_row(st, p, cells, sel1, sel2, x0, y0)
+        type(term_state), intent(in) :: st
+        type(QPainter), intent(inout) :: p
+        type(cell_t), intent(in) :: cells(:)
+        integer, intent(in) :: sel1, sel2, x0, y0
+        integer :: fgs(size(cells)), bgs(size(cells))
+        integer :: c, c0, k, x, cols, cur_font, dbg
+        character(len=:), allocatable :: run
+
+        cols = size(cells)
+        dbg = merge(st%fg_default, st%bg_default, st%session%screen%reverse_video)
+        do c = 1, cols
+            call cell_colors(st, cells(c), fgs(c), bgs(c))
+            if (c >= sel1 .and. c <= sel2) then
+                bgs(c) = st%sel_bg
+                if (st%sel_fg >= 0) fgs(c) = st%sel_fg
+            end if
+        end do
+        ! a wide character's second cell takes the colors of its first
+        do c = 2, cols
+            if (iand(cells(c)%attr, ATTR_WIDE_CONT) /= 0) then
+                fgs(c) = fgs(c - 1)
+                bgs(c) = bgs(c - 1)
+            end if
+        end do
+
+        ! backgrounds, in runs
+        c = 1
+        do while (c <= cols)
+            c0 = c
+            do while (c < cols)
+                if (bgs(c + 1) /= bgs(c0)) exit
+                c = c + 1
+            end do
+            if (bgs(c0) /= dbg) &
+                call p%fillRect(x0 + (c0 - 1) * st%cell_w, y0, (c - c0 + 1) * st%cell_w, st%cell_h, to_qcolor(bgs(c0)))
+            c = c + 1
+        end do
+
+        ! text, in runs of ASCII with the same look; other characters one by one
+        cur_font = -1
+        c = 1
+        do while (c <= cols)
+            if (iand(cells(c)%attr, ATTR_WIDE_CONT) /= 0 .or. &
+                (cells(c)%ch == 32 .and. cells(c)%mark1 == 0) .or. cells(c)%ch == 0) then
+                call decorate(c, c)
+                c = c + 1
+                cycle
+            end if
+            k = font_index(cells(c))
+            if (k /= cur_font) then
+                call p%setFont(st%fonts(k))
+                cur_font = k
+            end if
+            call p%setPen(to_qcolor(fgs(c)))
+            x = x0 + (c - 1) * st%cell_w
+            if (cells(c)%ch < 128 .and. cells(c)%mark1 == 0) then
+                c0 = c
+                do while (c < cols)
+                    if (.not. same_run(c0, c + 1)) exit
+                    c = c + 1
+                end do
+                if (st%exact_runs) then
+                    run = repeat(' ', c - c0 + 1)
+                    do k = c0, c
+                        run(k - c0 + 1:k - c0 + 1) = achar(cells(k)%ch)
+                    end do
+                    call p%drawText(x, y0 + st%ascent, run)
+                else
+                    do k = c0, c
+                        if (cells(k)%ch /= 32) &
+                            call p%drawText(x0 + (k - 1) * st%cell_w, y0 + st%ascent, achar(cells(k)%ch))
+                    end do
+                end if
+                call decorate(c0, c)
+            else
+                call p%drawText(x, y0 + st%ascent, cell_string(cells(c)))
+                call decorate(c, c)
+            end if
+            c = c + 1
+        end do
     contains
-        integer function font_index(cell)
-            type(cell_t), intent(in) :: cell
-            font_index = 0
-            if (iand(cell%attr, ATTR_BOLD) /= 0) font_index = 1
-            if (iand(cell%attr, ATTR_ITALIC) /= 0) font_index = font_index + 2
-        end function font_index
         logical function same_run(a, b)
             integer, intent(in) :: a, b
             same_run = cells(b)%ch >= 32 .and. cells(b)%ch < 128 .and. cells(b)%mark1 == 0 .and. &
@@ -1092,20 +1201,20 @@ contains
             integer, intent(in) :: a, b
             integer :: x1, x2, yy
             if (iand(cells(a)%attr, ATTR_UNDERLINE + ATTR_STRIKE) == 0) return
-            x1 = PAD + (a - 1) * st%cell_w
-            x2 = PAD + b * st%cell_w - 1
+            x1 = x0 + (a - 1) * st%cell_w
+            x2 = x0 + b * st%cell_w - 1
             if (iand(cells(a)%attr, ATTR_WIDE) /= 0) x2 = x2 + st%cell_w
             call p%setPen(to_qcolor(fgs(a)))
             if (iand(cells(a)%attr, ATTR_UNDERLINE) /= 0) then
-                yy = y + min(st%ascent + 2, st%cell_h - 1)
+                yy = y0 + min(st%ascent + 2, st%cell_h - 1)
                 call p%drawLine(x1, yy, x2, yy)
             end if
             if (iand(cells(a)%attr, ATTR_STRIKE) /= 0) then
-                yy = y + st%cell_h / 2
+                yy = y0 + st%cell_h / 2
                 call p%drawLine(x1, yy, x2, yy)
             end if
         end subroutine decorate
-    end subroutine paint
+    end subroutine draw_row
 
     !> A cell's character and combining marks, as UTF-8.
     function cell_string(c) result(s)
