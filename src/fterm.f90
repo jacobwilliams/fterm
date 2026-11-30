@@ -1,4 +1,4 @@
-!> fterm: a terminal emulator library for Fortran programs.
+!> fterm -- a terminal emulator library for Fortran programs.
 !>
 !> `use fterm` gives everything:
 !>

@@ -1,4 +1,4 @@
-!> QtfTerminal: a Qt widget showing a terminal session.
+!> QtfTerminal -- a Qt widget showing a terminal session.
 !>
 !> It paints the screen, sends the user's keys to the program, selects and
 !> copies text, scrolls back with the wheel, and resizes the terminal with
@@ -30,6 +30,10 @@ module fterm_widget
     integer, parameter :: BLINK_MS = 530
     integer, parameter :: EXIT_POLL_MS = 200
     integer, parameter :: MULTI_CLICK_MS = 400
+    !> Scrolling a program (mouse wheel reports, or arrow keys on the alternate
+    !> screen) waits for its answer to the previous step -- some output -- or
+    !> this long. See on_wheel.
+    integer, parameter :: WHEEL_ANSWER_MS = 150
     ! Resizing: the program (a shell) is told the size at once when a resize
     ! starts, and the screen then keeps that size until the program's redraw
     ! has arrived, so the redraw is drawn at the width it was made for.
@@ -89,6 +93,8 @@ module fterm_widget
         integer :: view_offset = 0                 !! lines scrolled back
         integer(int64) :: last_pushed = 0
         integer :: wheel_px = 0                    !! trackpad pixels not yet scrolled
+        integer(int64) :: wheel_sent = -100000     !! when the last scroll step was sent to the program (ms)
+        logical :: wheel_waiting = .false.         !! ... and its answer has not arrived yet
         integer :: wheel_angle = 0                 !! wheel angle (x3 lines) not yet scrolled
         integer :: mouse_down = -1                 !! button being reported to the program (-1: none)
         integer :: last_mouse_row = 0, last_mouse_col = 0
@@ -654,6 +660,7 @@ contains
     subroutine read_output(st)
         type(term_state), intent(inout) :: st
         if (st%session%pump()) then
+            st%wheel_waiting = .false.             ! (the program answered a scroll step)
             call after_output(st)
             if (st%awaiting_redraw) call st%redraw_timer%start(REDRAW_QUIET_MS)
         end if
@@ -1648,17 +1655,27 @@ contains
             call wheel_lines(data%wheel_px, data%wheel_angle, pd%y, event%angleDeltaY(), data%cell_h, lines)
             call event%accept()
             if (lines == 0) return
-            if (reporting(data, event%modifiers())) then
-                call hit(data, event%x(), event%y(), id, col, row)
-                do i = 1, abs(lines)
+            if (reporting(data, event%modifiers()) .or. data%session%screen%alt) then
+                ! Scrolling a program: one step at a time, each after the program
+                ! has answered the previous one (with output) or WHEEL_ANSWER_MS
+                ! have passed; steps meanwhile are dropped. A program redraws for
+                ! each step, and a burst of steps can overfill a relay between
+                ! fterm and the program -- `pixi shell` deadlocks when the input
+                ! it forwards fills while the program is busy writing.
+                if (data%wheel_waiting .and. now_ms() - data%wheel_sent < WHEEL_ANSWER_MS) return
+                data%wheel_waiting = .true.
+                data%wheel_sent = now_ms()
+                if (reporting(data, event%modifiers())) then
+                    ! one wheel report per event, as xterm sends
+                    call hit(data, event%x(), event%y(), id, col, row)
                     call report_mouse(data, merge(64, 65, lines > 0), row, col, event%modifiers(), .false., .false.)
-                end do
-            else if (data%session%screen%alt) then
-                ! full-screen programs (less, vim) scroll with the arrow keys
-                arrow = key_bytes(merge(KEY_UP, KEY_DOWN, lines > 0), 0, '', data%session%screen%app_cursor)
-                do i = 1, abs(lines)
-                    call send(data, arrow)
-                end do
+                else
+                    ! full-screen programs (less, vim) scroll with the arrow keys
+                    arrow = key_bytes(merge(KEY_UP, KEY_DOWN, lines > 0), 0, '', data%session%screen%app_cursor)
+                    do i = 1, min(abs(lines), 3)
+                        call send(data, arrow)
+                    end do
+                end if
             else
                 call scroll_view(data, lines)
             end if
