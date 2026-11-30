@@ -2,9 +2,7 @@
   <img src="media/logo.svg" width="128" height="128" alt="fterm logo: a prompt chevron and the Fortran F in a terminal window">
 </p>
 
-# fterm
-
-A terminal emulator library for Fortran programs:
+**fterm** — A terminal emulator library for Fortran programs:
 
 - a **pseudo-terminal** (`fterm_pty`) to run a shell or another interactive program;
 - an **xterm-compatible emulator** (`fterm_vt`, `fterm_screen`) that turns the
@@ -13,8 +11,6 @@ A terminal emulator library for Fortran programs:
   the user's keys back, built on [qt-fortran](https://github.com/jacobwilliams/qt-fortran).
 
 ![A macOS window running zsh in QtfTerminal: ls lists the fterm repository in color](media/screenshot.png)
-
-See [PLAN.md](PLAN.md) for the design.
 
 ## Build, test, run
 
@@ -31,6 +27,8 @@ settings fpm needs. To run another program in the example, name it after the tas
 pixi run example htop       # htop is in the pixi environment on osx-arm64
 pixi run example vim README.md
 ```
+
+See [PLAN.md](PLAN.md) for the design.
 
 ## Use
 
