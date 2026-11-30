@@ -32,7 +32,7 @@ contains
 
     !> True for keys that only modify others (Shift, Ctrl, ...): they send nothing.
     pure logical function is_modifier_key(key)
-        integer, intent(in) :: key
+        integer, intent(in) :: key   !! a Qt::Key code
         is_modifier_key = key == KEY_SHIFT .or. key == KEY_CONTROL .or. key == KEY_META .or. &
                           key == KEY_ALT .or. key == KEY_CAPSLOCK .or. key == KEY_NUMLOCK .or. &
                           key == int(z'01001103') .or. key == int(z'01001104')   ! AltGr, Super
@@ -40,7 +40,7 @@ contains
 
     !> An integer as text.
     pure function itoa(i) result(s)
-        integer, intent(in) :: i
+        integer, intent(in) :: i   !! the integer
         character(len=:), allocatable :: s
         character(len=12) :: buf
         write(buf, '(I0)') i
@@ -49,7 +49,7 @@ contains
 
     !> xterm's modifier parameter: 1 + Shift(1) + Alt(2) + Ctrl(4) + Meta(8).
     pure integer function mod_param(mods)
-        integer, intent(in) :: mods
+        integer, intent(in) :: mods   !! MOD_* bits
         mod_param = 1 + iand(mods, MOD_SHIFT + MOD_ALT + MOD_CTRL + MOD_META)
     end function mod_param
 
@@ -58,10 +58,11 @@ contains
     !> `app_cursor` and `app_keypad` are the screen's DECCKM and DECKPAM
     !> modes, `newline_mode` its LNM. Empty if the key sends nothing.
     pure function key_bytes(key, mods, text, app_cursor, app_keypad, newline_mode) result(s)
-        integer, intent(in) :: key, mods
-        character(len=*), intent(in) :: text
-        logical, intent(in) :: app_cursor
+        integer, intent(in) :: key, mods   !! the key (a Qt::Key code) and its modifiers (MOD_* bits)
+        character(len=*), intent(in) :: text   !! the text the key produces (UTF-8), possibly empty
+        logical, intent(in) :: app_cursor   !! application cursor keys (DECCKM) are on
         logical, intent(in), optional :: app_keypad, newline_mode
+            !! application keypad (DECKPAM) and newline mode (LNM) are on
         character(len=:), allocatable :: s
         logical :: shift, alt, ctrl, keypad, lnm, akp
         integer :: m, c
@@ -159,7 +160,7 @@ contains
     contains
         !> Arrows, Home and End: CSI x, SS3 x in application cursor mode, CSI 1;m x with modifiers.
         pure function cursor_key(final) result(r)
-            character, intent(in) :: final
+            character, intent(in) :: final   !! the final letter: A, B, C, D (arrows), H (Home), F (End)
             character(len=:), allocatable :: r
             if (m > 1) then
                 r = CSI // '1;' // itoa(m) // final
@@ -171,7 +172,7 @@ contains
         end function cursor_key
         !> CSI n ~ or CSI n ; m ~.
         pure function tilde(n) result(r)
-            integer, intent(in) :: n
+            integer, intent(in) :: n   !! the key's number in CSI n ~
             character(len=:), allocatable :: r
             if (m > 1) then
                 r = CSI // itoa(n) // ';' // itoa(m) // '~'
@@ -183,14 +184,14 @@ contains
 
     !> The number in CSI n ~ for F5..F12.
     pure integer function fkey_code(f)
-        integer, intent(in) :: f
+        integer, intent(in) :: f   !! the function key number, 5..12
         integer, parameter :: codes(5:12) = [15, 17, 18, 19, 20, 21, 23, 24]
         fkey_code = codes(f)
     end function fkey_code
 
     !> The C0 control Ctrl+key sends, or -1.
     pure integer function ctrl_char(key)
-        integer, intent(in) :: key
+        integer, intent(in) :: key   !! a Qt::Key code
         ctrl_char = -1
         select case (key)
         case (KEY_A:KEY_Z)
@@ -216,7 +217,7 @@ contains
 
     !> Keypad keys in application keypad mode (SS3 sequences), or ''.
     pure function keypad_key(key) result(s)
-        integer, intent(in) :: key
+        integer, intent(in) :: key   !! a Qt::Key code
         character(len=:), allocatable :: s
         s = ''
         select case (key)
@@ -243,8 +244,8 @@ contains
     !> Enter), and with bracketed paste the text is wrapped in CSI 200~ ...
     !> CSI 201~ (with any CSI 201~ inside it removed, so the paste cannot end early).
     pure function paste_bytes(text, bracketed) result(s)
-        character(len=*), intent(in) :: text
-        logical, intent(in) :: bracketed
+        character(len=*), intent(in) :: text   !! the pasted text (UTF-8)
+        logical, intent(in) :: bracketed   !! bracketed paste mode (2004) is on
         character(len=:), allocatable :: s
         character(len=:), allocatable :: t
         integer :: i, k

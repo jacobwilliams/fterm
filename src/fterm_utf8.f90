@@ -30,7 +30,7 @@ contains
 
     !> Forget a partly decoded character.
     elemental subroutine utf8_reset(self)
-        class(utf8_decoder), intent(inout) :: self
+        class(utf8_decoder), intent(inout) :: self   !! the decoder
         self%need = 0
         self%seen = 0
         self%cp = 0
@@ -39,7 +39,7 @@ contains
 
     !> True while a multi-byte character is incomplete.
     pure logical function utf8_pending(self)
-        class(utf8_decoder), intent(in) :: self
+        class(utf8_decoder), intent(in) :: self   !! the decoder
         utf8_pending = self%need > 0
     end function utf8_pending
 
@@ -48,10 +48,10 @@ contains
     !> sequence is cut short by a byte that starts a new character (U+FFFD,
     !> then that character, or a second U+FFFD).
     pure subroutine utf8_feed(self, byte, out, n)
-        class(utf8_decoder), intent(inout) :: self
+        class(utf8_decoder), intent(inout) :: self   !! the decoder
         integer, intent(in) :: byte          !! 0..255
-        integer(int32), intent(out) :: out(2)
-        integer, intent(out) :: n
+        integer(int32), intent(out) :: out(2)   !! the code points that came out
+        integer, intent(out) :: n   !! how many came out, 0..2
         n = 0
         out = 0
         if (self%need > 0) then
@@ -100,7 +100,7 @@ contains
 
     !> The UTF-8 encoding of a code point (U+FFFD for invalid ones).
     pure function utf8_encode(cp) result(s)
-        integer(int32), intent(in) :: cp
+        integer(int32), intent(in) :: cp   !! the code point
         character(len=:), allocatable :: s
         integer(int32) :: c
         c = cp
@@ -121,7 +121,7 @@ contains
 
     !> Decode a whole UTF-8 string into code points.
     pure function utf8_decode(s) result(cps)
-        character(len=*), intent(in) :: s
+        character(len=*), intent(in) :: s   !! UTF-8 text
         integer(int32), allocatable :: cps(:)
         type(utf8_decoder) :: d
         integer(int32) :: out(2), buf(len(s) + 1)
@@ -142,7 +142,7 @@ contains
     !> The number of terminal columns a character takes: 0 (combining marks),
     !> 1 or 2 (wide East Asian characters and emoji); -1 for control characters.
     pure integer function char_width(cp)
-        integer(int32), intent(in) :: cp
+        integer(int32), intent(in) :: cp   !! the code point
         if (cp < 32 .or. (cp >= 127 .and. cp < 160)) then
             char_width = -1
         else if (cp < 768) then
@@ -158,8 +158,8 @@ contains
 
     !> Binary search of a sorted table of (first, last) ranges.
     pure logical function in_table(table, cp)
-        integer(int32), intent(in) :: table(:, :)
-        integer(int32), intent(in) :: cp
+        integer(int32), intent(in) :: table(:, :)   !! the ranges, (first, last) per column, sorted
+        integer(int32), intent(in) :: cp   !! the code point
         integer :: lo, hi, mid
         in_table = .false.
         lo = 1

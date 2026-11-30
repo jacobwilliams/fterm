@@ -161,7 +161,7 @@ contains
 
     !> A terminal widget (24 x 80 until it is resized), not yet running anything.
     function qtfterminal_new(parent) result(t)
-        class(QWidget), intent(in), optional :: parent
+        class(QWidget), intent(in), optional :: parent   !! the parent widget (none: a top-level window)
         type(QtfTerminal) :: t
         type(term_state), pointer :: st
         type(QFont) :: wf
@@ -221,7 +221,7 @@ contains
 
     !> xterm-like default colors on a dark background.
     subroutine default_colors(st)
-        type(term_state), intent(inout) :: st
+        type(term_state), intent(inout) :: st   !! the terminal's state
         integer, parameter :: base(0:15) = [int(z'000000'), int(z'CD3131'), int(z'0DBC79'), int(z'E5E510'), &
             int(z'2472C8'), int(z'BC3FBC'), int(z'11A8CD'), int(z'E5E5E5'), int(z'666666'), int(z'F14C4C'), &
             int(z'23D18B'), int(z'F5F543'), int(z'3B8EEA'), int(z'D670D6'), int(z'29B8DB'), int(z'FFFFFF')]
@@ -247,27 +247,27 @@ contains
 
     !> A color as one integer, 0xRRGGBB.
     pure integer function pack_rgb(r, g, b)
-        integer, intent(in) :: r, g, b
+        integer, intent(in) :: r, g, b   !! red, green and blue, 0..255
         pack_rgb = ishft(r, 16) + ishft(g, 8) + b
     end function pack_rgb
 
     !> The QColor of a packed 0xRRGGBB color.
     pure type(QColor) function to_qcolor(rgb)
-        integer, intent(in) :: rgb
+        integer, intent(in) :: rgb   !! a packed color, 0xRRGGBB
         to_qcolor = QColor(iand(ishft(rgb, -16), 255), iand(ishft(rgb, -8), 255), iand(rgb, 255))
     end function to_qcolor
 
     !> The packed 0xRRGGBB color of a QColor.
     pure integer function from_qcolor(c)
-        type(QColor), intent(in) :: c
+        type(QColor), intent(in) :: c   !! the color
         from_qcolor = pack_rgb(c%r, c%g, c%b)
     end function from_qcolor
 
     !> Use font `family` at `size` points, and measure the cells.
     subroutine set_font(st, family, size)
-        type(term_state), intent(inout) :: st
-        character(len=*), intent(in) :: family
-        real(c_double), intent(in) :: size
+        type(term_state), intent(inout) :: st   !! the terminal's state
+        character(len=*), intent(in) :: family   !! the font family
+        real(c_double), intent(in) :: size   !! its size in points (<= 0: 12)
         type(QFontMetrics) :: fm
         real(c_double) :: pt
         integer :: k
@@ -294,7 +294,7 @@ contains
 
     !> The width taken by the scroll bar (0 if hidden).
     integer function bar_width(st)
-        type(term_state), intent(in) :: st
+        type(term_state), intent(in) :: st   !! the terminal's state
         type(QSize) :: hint
         bar_width = 0
         if (.not. st%bar_visible) return
@@ -304,7 +304,7 @@ contains
 
     !> Room for 80 x 24 cells (and the scroll bar); at least 10 x 2.
     subroutine set_size_hints(st)
-        type(term_state), intent(inout) :: st
+        type(term_state), intent(inout) :: st   !! the terminal's state
         call st%w%setSizeHint(80 * st%cell_w + 2 * PAD + bar_width(st), 24 * st%cell_h + 2 * PAD)
         call st%w%setMinimumSizeHint(10 * st%cell_w + 2 * PAD + bar_width(st), 2 * st%cell_h + 2 * PAD)
     end subroutine set_size_hints
@@ -312,7 +312,7 @@ contains
     !> Show the scrollback position on the scroll bar: its value runs from 0
     !> (the oldest line at the top) to the scrollback length (the bottom).
     subroutine update_bar(st)
-        type(term_state), intent(inout) :: st
+        type(term_state), intent(inout) :: st   !! the terminal's state
         integer :: n
         if (.not. st%alive) return
         associate (scr => st%session%screen)
@@ -328,8 +328,8 @@ contains
 
     !> The user moved the scroll bar.
     subroutine on_bar(value, data)
-        integer, intent(in) :: value
-        class(*), intent(inout), optional :: data
+        integer, intent(in) :: value   !! the scroll bar's value (0: the oldest line at the top)
+        class(*), intent(inout), optional :: data   !! the terminal's state (a term_state)
         select type (data)
         type is (term_state)
             if (data%bar_updating) return
@@ -346,12 +346,12 @@ contains
     !> ("NAME=VALUE") added to the environment. `stat` is 0 on success;
     !> without `stat` a failure is shown on the screen.
     subroutine term_start(self, program, args, cwd, env, stat)
-        class(QtfTerminal), intent(inout) :: self
-        character(len=*), intent(in) :: program
-        character(len=*), intent(in), optional :: args(:)
-        character(len=*), intent(in), optional :: cwd
-        character(len=*), intent(in), optional :: env(:)
-        integer, intent(out), optional :: stat
+        class(QtfTerminal), intent(inout) :: self   !! the terminal widget
+        character(len=*), intent(in) :: program   !! the program to run
+        character(len=*), intent(in), optional :: args(:)   !! its arguments (each trimmed)
+        character(len=*), intent(in), optional :: cwd   !! its working directory
+        character(len=*), intent(in), optional :: env(:)   !! "NAME=VALUE" items for its environment
+        integer, intent(out), optional :: stat   !! 0 on success, else the system's error number
         type(term_state), pointer :: st
         integer :: s
         integer(c_intptr_t) :: h
@@ -385,16 +385,16 @@ contains
 
     !> Send text to the program, as if typed (no translation: use achar(13) for Enter).
     subroutine term_sendText(self, text)
-        class(QtfTerminal), intent(inout) :: self
-        character(len=*), intent(in) :: text
+        class(QtfTerminal), intent(inout) :: self   !! the terminal widget
+        character(len=*), intent(in) :: text   !! the text (UTF-8)
         if (.not. associated(self%st)) return
         call send(self%st, text)
     end subroutine term_sendText
 
     !> Show output as if the program had written it (without a program, or for tests).
     subroutine term_feed(self, bytes)
-        class(QtfTerminal), intent(inout) :: self
-        character(len=*), intent(in) :: bytes
+        class(QtfTerminal), intent(inout) :: self   !! the terminal widget
+        character(len=*), intent(in) :: bytes   !! output to show
         if (.not. associated(self%st)) return
         call self%st%session%feed(bytes)
         call after_output(self%st)
@@ -402,7 +402,7 @@ contains
 
     !> Read the program's pending output now (normally done when it arrives).
     subroutine term_processOutput(self)
-        class(QtfTerminal), intent(inout) :: self
+        class(QtfTerminal), intent(inout) :: self   !! the terminal widget
         if (.not. associated(self%st)) return
         call read_output(self%st)
     end subroutine term_processOutput
@@ -411,9 +411,10 @@ contains
     !> are changed); the others are the default text and background colors,
     !> the cursor and the selection background.
     subroutine term_setColors(self, palette, foreground, background, cursor, selection)
-        class(QtfTerminal), intent(inout) :: self
-        type(QColor), intent(in), optional :: palette(:)
+        class(QtfTerminal), intent(inout) :: self   !! the terminal widget
+        type(QColor), intent(in), optional :: palette(:)   !! the 16 ANSI colors (or the first of them)
         type(QColor), intent(in), optional :: foreground, background, cursor, selection
+            !! text, background, cursor and selection colors
         integer :: i
         if (.not. associated(self%st)) return
         associate (st => self%st)
@@ -437,8 +438,8 @@ contains
 
     !> Keep `n` lines of scrollback (default 10000).
     subroutine term_setScrollbackLines(self, n)
-        class(QtfTerminal), intent(inout) :: self
-        integer, intent(in) :: n
+        class(QtfTerminal), intent(inout) :: self   !! the terminal widget
+        integer, intent(in) :: n   !! the number of lines
         if (.not. associated(self%st)) return
         call self%st%session%screen%set_scrollback_limit(n)
         self%st%view_offset = min(self%st%view_offset, self%st%session%screen%sb_count)
@@ -449,9 +450,9 @@ contains
 
     !> Use another font (family '' keeps the current one; size <= 0 keeps it).
     subroutine term_setTerminalFont(self, family, pointSize)
-        class(QtfTerminal), intent(inout) :: self
-        character(len=*), intent(in), optional :: family
-        real(c_double), intent(in), optional :: pointSize
+        class(QtfTerminal), intent(inout) :: self   !! the terminal widget
+        character(len=*), intent(in), optional :: family   !! the font family ('': keep it)
+        real(c_double), intent(in), optional :: pointSize   !! the size in points (<= 0: keep it)
         character(len=:), allocatable :: fam
         real(c_double) :: pt
         if (.not. associated(self%st)) return
@@ -473,7 +474,7 @@ contains
 
     !> Clear the scrollback and the screen (keeping the cursor's line).
     subroutine term_clear(self)
-        class(QtfTerminal), intent(inout) :: self
+        class(QtfTerminal), intent(inout) :: self   !! the terminal widget
         if (.not. associated(self%st)) return
         call self%st%session%screen%clear_all()
         self%st%view_offset = 0
@@ -484,7 +485,7 @@ contains
 
     !> Copy the selection to the clipboard.
     subroutine term_copy(self)
-        class(QtfTerminal), intent(inout) :: self
+        class(QtfTerminal), intent(inout) :: self   !! the terminal widget
         type(QClipboard) :: cb
         if (.not. associated(self%st)) return
         if (.not. self%st%has_sel) return
@@ -494,14 +495,14 @@ contains
 
     !> Paste the clipboard (bracketed if the program asked for it).
     subroutine term_paste(self)
-        class(QtfTerminal), intent(inout) :: self
+        class(QtfTerminal), intent(inout) :: self   !! the terminal widget
         if (.not. associated(self%st)) return
         call paste_from(self%st, QClipboard_Clipboard)
     end subroutine term_paste
 
     !> Select everything (the scrollback and the screen).
     subroutine term_selectAll(self)
-        class(QtfTerminal), intent(inout) :: self
+        class(QtfTerminal), intent(inout) :: self   !! the terminal widget
         if (.not. associated(self%st)) return
         associate (st => self%st, scr => self%st%session%screen)
             st%has_sel = .true.
@@ -516,7 +517,7 @@ contains
 
     !> The selected text ('' if none).
     function term_selectedText(self) result(s)
-        class(QtfTerminal), intent(in) :: self
+        class(QtfTerminal), intent(in) :: self   !! the terminal widget
         character(len=:), allocatable :: s
         s = ''
         if (.not. associated(self%st)) return
@@ -525,7 +526,7 @@ contains
 
     !> Show the bottom of the output (leave the scrollback).
     subroutine term_scrollToBottom(self)
-        class(QtfTerminal), intent(inout) :: self
+        class(QtfTerminal), intent(inout) :: self   !! the terminal widget
         if (.not. associated(self%st)) return
         self%st%view_offset = 0
         call update_bar(self%st)
@@ -534,8 +535,8 @@ contains
 
     !> Show (default) or hide the scroll bar.
     subroutine term_setScrollBarVisible(self, visible)
-        class(QtfTerminal), intent(inout) :: self
-        logical, intent(in) :: visible
+        class(QtfTerminal), intent(inout) :: self   !! the terminal widget
+        logical, intent(in) :: visible   !! show the scroll bar
         if (.not. associated(self%st)) return
         self%st%bar_visible = visible
         call set_size_hints(self%st)
@@ -545,63 +546,63 @@ contains
 
     !> The scroll bar (e.g. to style it).
     function term_scrollBar(self) result(bar)
-        class(QtfTerminal), intent(in) :: self
+        class(QtfTerminal), intent(in) :: self   !! the terminal widget
         type(QScrollBar) :: bar
         if (associated(self%st)) bar = self%st%bar
     end function term_scrollBar
 
     !> True while the started program runs.
     logical function term_isRunning(self)
-        class(QtfTerminal), intent(in) :: self
+        class(QtfTerminal), intent(in) :: self   !! the terminal widget
         term_isRunning = .false.
         if (associated(self%st)) term_isRunning = self%st%session%is_running()
     end function term_isRunning
 
     !> The program's exit code, once it has finished.
     integer function term_exitStatus(self)
-        class(QtfTerminal), intent(in) :: self
+        class(QtfTerminal), intent(in) :: self   !! the terminal widget
         term_exitStatus = 0
         if (associated(self%st)) term_exitStatus = self%st%session%exit_status
     end function term_exitStatus
 
     !> End the program (it gets a hang-up, as when a terminal window closes).
     subroutine term_terminate(self)
-        class(QtfTerminal), intent(inout) :: self
+        class(QtfTerminal), intent(inout) :: self   !! the terminal widget
         if (.not. associated(self%st)) return
         call self%st%session%pty%kill()
     end subroutine term_terminate
 
     !> The number of rows of the terminal.
     integer function term_rows(self)
-        class(QtfTerminal), intent(in) :: self
+        class(QtfTerminal), intent(in) :: self   !! the terminal widget
         term_rows = 0
         if (associated(self%st)) term_rows = self%st%session%screen%rows
     end function term_rows
 
     !> The number of columns of the terminal.
     integer function term_cols(self)
-        class(QtfTerminal), intent(in) :: self
+        class(QtfTerminal), intent(in) :: self   !! the terminal widget
         term_cols = 0
         if (associated(self%st)) term_cols = self%st%session%screen%cols
     end function term_cols
 
     !> The width of a character cell, in pixels.
     integer function term_cellWidth(self)
-        class(QtfTerminal), intent(in) :: self
+        class(QtfTerminal), intent(in) :: self   !! the terminal widget
         term_cellWidth = 0
         if (associated(self%st)) term_cellWidth = self%st%cell_w
     end function term_cellWidth
 
     !> The height of a character cell (a row), in pixels.
     integer function term_cellHeight(self)
-        class(QtfTerminal), intent(in) :: self
+        class(QtfTerminal), intent(in) :: self   !! the terminal widget
         term_cellHeight = 0
         if (associated(self%st)) term_cellHeight = self%st%cell_h
     end function term_cellHeight
 
     !> The screen's text (rows separated by LF).
     function term_screenText(self) result(s)
-        class(QtfTerminal), intent(in) :: self
+        class(QtfTerminal), intent(in) :: self   !! the terminal widget
         character(len=:), allocatable :: s
         s = ''
         if (associated(self%st)) s = self%st%session%screen%text()
@@ -609,7 +610,7 @@ contains
 
     !> The window title the program set.
     function term_title(self) result(s)
-        class(QtfTerminal), intent(in) :: self
+        class(QtfTerminal), intent(in) :: self   !! the terminal widget
         character(len=:), allocatable :: s
         s = ''
         if (associated(self%st)) s = self%st%session%screen%title
@@ -620,7 +621,7 @@ contains
 
     !> Stop watching the pseudo-terminal (its output and its input) and delete the notifiers.
     subroutine stop_watching(st)
-        type(term_state), intent(inout) :: st
+        type(term_state), intent(inout) :: st   !! the terminal's state
         if (st%have_sn) then
             call st%sn%setEnabled(.false.)
             call st%sn%deleteLater()
@@ -641,22 +642,22 @@ contains
     !> Send bytes to the program. They are queued if it is not reading now;
     !> then the terminal is watched until it can take them.
     subroutine send(st, bytes)
-        type(term_state), intent(inout) :: st
-        character(len=*), intent(in) :: bytes
+        type(term_state), intent(inout) :: st   !! the terminal's state
+        character(len=*), intent(in) :: bytes   !! the bytes
         call st%session%send(bytes)
         call watch_writes(st)
     end subroutine send
 
     !> Watch for the terminal taking input exactly while input is queued.
     subroutine watch_writes(st)
-        type(term_state), intent(inout) :: st
+        type(term_state), intent(inout) :: st   !! the terminal's state
         if (st%have_wsn) call st%wsn%setEnabled(st%session%pending())
     end subroutine watch_writes
 
     !> The terminal can take input again: send what is queued.
     subroutine on_writable(socket, data)
-        integer, intent(in) :: socket
-        class(*), intent(inout), optional :: data
+        integer, intent(in) :: socket   !! the descriptor (unused)
+        class(*), intent(inout), optional :: data   !! the terminal's state (a term_state)
         select type (data)
         type is (term_state)
             call data%session%flush()
@@ -666,7 +667,7 @@ contains
 
     !> Read what the program wrote, and show it.
     subroutine read_output(st)
-        type(term_state), intent(inout) :: st
+        type(term_state), intent(inout) :: st   !! the terminal's state
         if (st%session%pump()) then
             st%wheel_waiting = .false.             ! (the program answered a scroll step)
             call after_output(st)
@@ -683,7 +684,7 @@ contains
 
     !> After the screen changed: signals, scrollback position, repaint.
     subroutine after_output(st)
-        type(term_state), intent(inout) :: st
+        type(term_state), intent(inout) :: st   !! the terminal's state
         integer :: pushed, k
         associate (scr => st%session%screen)
             if (scr%title_changed) then
@@ -711,7 +712,7 @@ contains
 
     !> If the program has exited: read its last output, stop watching, and emit `finished`.
     subroutine check_finished(st)
-        type(term_state), intent(inout) :: st
+        type(term_state), intent(inout) :: st   !! the terminal's state
         if (st%session%check_exit()) then
             call after_output(st)
             call st%exit_timer%stop()
@@ -723,8 +724,8 @@ contains
 
     !> QSocketNotifier slot (Unix): the program wrote something.
     subroutine on_output(socket, data)
-        integer, intent(in) :: socket
-        class(*), intent(inout), optional :: data
+        integer, intent(in) :: socket   !! the descriptor (unused)
+        class(*), intent(inout), optional :: data   !! the terminal's state (a term_state)
         select type (data)
         type is (term_state)
             call read_output(data)
@@ -733,7 +734,7 @@ contains
 
     !> QWinEventNotifier slot (Windows): the overlapped read completed.
     subroutine on_output_win(data)
-        class(*), intent(inout), optional :: data
+        class(*), intent(inout), optional :: data   !! the terminal's state (a term_state)
         select type (data)
         type is (term_state)
             call read_output(data)
@@ -742,7 +743,7 @@ contains
 
     !> Timer slot: read any output and check whether the program has exited.
     subroutine on_exit_poll(data)
-        class(*), intent(inout), optional :: data
+        class(*), intent(inout), optional :: data   !! the terminal's state (a term_state)
         select type (data)
         type is (term_state)
             if (data%session%pump()) call after_output(data)
@@ -752,7 +753,7 @@ contains
 
     !> The widget is being destroyed: release the row images and end the program.
     subroutine on_destroyed(data)
-        class(*), intent(inout), optional :: data
+        class(*), intent(inout), optional :: data   !! the terminal's state (a term_state)
         select type (data)
         type is (term_state)
             data%alive = .false.
@@ -769,7 +770,7 @@ contains
 
     !> The widget's size changed (or the font, or the scroll bar): size the screen to it.
     subroutine fit_to_widget(st)
-        type(term_state), intent(inout) :: st
+        type(term_state), intent(inout) :: st   !! the terminal's state
         integer :: bw
         bw = bar_width(st)
         call st%bar%setVisible(st%bar_visible)
@@ -783,7 +784,7 @@ contains
     !> Resize the screen to the wanted size, and tell the program: at once
     !> after a quiet spell, else when the burst of resizes ends.
     subroutine apply_size(st)
-        type(term_state), intent(inout) :: st
+        type(term_state), intent(inout) :: st   !! the terminal's state
         logical :: burst
         associate (rows => st%want_rows, cols => st%want_cols)
             if (rows /= st%session%screen%rows .or. cols /= st%session%screen%cols) then
@@ -802,7 +803,7 @@ contains
 
     !> Tell the program the screen's size, and wait for its redraw.
     subroutine tell_size(st)
-        type(term_state), intent(inout) :: st
+        type(term_state), intent(inout) :: st   !! the terminal's state
         associate (ses => st%session)
             if (ses%told_rows == ses%screen%rows .and. ses%told_cols == ses%screen%cols) return
             call ses%notify_size()
@@ -813,7 +814,7 @@ contains
 
     !> A burst of resizes has ended: tell the program the final size.
     subroutine on_resize_settled(data)
-        class(*), intent(inout), optional :: data
+        class(*), intent(inout), optional :: data   !! the terminal's state (a term_state)
         select type (data)
         type is (term_state)
             if (.not. data%awaiting_redraw) call tell_size(data)
@@ -822,7 +823,7 @@ contains
 
     !> The program's redraw has arrived (or it did not redraw): resizes may go on.
     subroutine on_redraw_done(data)
-        class(*), intent(inout), optional :: data
+        class(*), intent(inout), optional :: data   !! the terminal's state (a term_state)
         select type (data)
         type is (term_state)
             data%awaiting_redraw = .false.
@@ -837,8 +838,8 @@ contains
 
     !> Resize slot: size the terminal to the widget.
     subroutine on_resize(event, data)
-        type(QResizeEvent), intent(in) :: event
-        class(*), intent(inout), optional :: data
+        type(QResizeEvent), intent(in) :: event   !! the resize event (unused: the widget's size is read)
+        class(*), intent(inout), optional :: data   !! the terminal's state (a term_state)
         select type (data)
         type is (term_state)
             call fit_to_widget(data)
@@ -851,9 +852,9 @@ contains
 
     !> The packed colors a cell is drawn with.
     subroutine cell_colors(st, c, fg, bg)
-        type(term_state), intent(in) :: st
-        type(cell_t), intent(in) :: c
-        integer, intent(out) :: fg, bg
+        type(term_state), intent(in) :: st   !! the terminal's state
+        type(cell_t), intent(in) :: c   !! the cell
+        integer, intent(out) :: fg, bg   !! its text and background colors, packed
         integer :: t, dfg, dbg
         dfg = st%fg_default
         dbg = st%bg_default
@@ -874,8 +875,8 @@ contains
     contains
         !> A cell color (default, indexed or RGB) as a packed color.
         integer function resolve(color, default)
-            integer(int32), intent(in) :: color
-            integer, intent(in) :: default
+            integer(int32), intent(in) :: color   !! a cell color: COLOR_DEFAULT, an index, or COLOR_RGB + rgb
+            integer, intent(in) :: default   !! the packed color for COLOR_DEFAULT
             integer :: r, g, b
             if (color == COLOR_DEFAULT) then
                 resolve = default
@@ -890,7 +891,7 @@ contains
 
     !> The color halfway between two packed colors (for faint text).
     pure integer function blend(a, b)
-        integer, intent(in) :: a, b
+        integer, intent(in) :: a, b   !! packed colors
         blend = pack_rgb((iand(ishft(a, -16), 255) + iand(ishft(b, -16), 255)) / 2, &
                          (iand(ishft(a, -8), 255) + iand(ishft(b, -8), 255)) / 2, &
                          (iand(a, 255) + iand(b, 255)) / 2)
@@ -898,9 +899,9 @@ contains
 
     !> The selection, ordered and expanded to its unit (words, lines).
     subroutine sel_range(st, l1, c1, l2, c2)
-        type(term_state), intent(in) :: st
-        integer(int64), intent(out) :: l1, l2
-        integer, intent(out) :: c1, c2
+        type(term_state), intent(in) :: st   !! the terminal's state
+        integer(int64), intent(out) :: l1, l2   !! the first and last line ids
+        integer, intent(out) :: c1, c2   !! the first column on l1, the last on l2
         type(cell_t), allocatable :: cells(:)
         integer :: a, b
         logical :: ok
@@ -932,9 +933,9 @@ contains
 
     !> The word around column `col` (a, b): letters, digits and path characters.
     subroutine word_at(cells, col, a, b)
-        type(cell_t), intent(in) :: cells(:)
-        integer, intent(in) :: col
-        integer, intent(out) :: a, b
+        type(cell_t), intent(in) :: cells(:)   !! the line
+        integer, intent(in) :: col   !! a column in the word
+        integer, intent(out) :: a, b   !! the word's first and last columns
         a = min(max(col, 1), size(cells))
         b = a
         if (.not. is_word(cells(a))) return
@@ -949,7 +950,7 @@ contains
     contains
         !> True for a character that is part of a word when double-clicking.
         logical function is_word(c)
-            type(cell_t), intent(in) :: c
+            type(cell_t), intent(in) :: c   !! the cell
             if (iand(c%attr, ATTR_WIDE_CONT) /= 0) then
                 is_word = .true.
             else if (c%ch > 127) then
@@ -963,8 +964,8 @@ contains
 
     !> Paint slot.
     subroutine on_paint(painter, data)
-        type(QPainter), intent(inout) :: painter
-        class(*), intent(inout), optional :: data
+        type(QPainter), intent(inout) :: painter   !! active on the widget
+        class(*), intent(inout), optional :: data   !! the terminal's state (a term_state)
         select type (data)
         type is (term_state)
             call paint(data, painter)
@@ -973,9 +974,9 @@ contains
 
     !> The selected columns of line `id` (c1 > c2 if none).
     subroutine row_selection(st, id, c1, c2)
-        type(term_state), intent(in) :: st
-        integer(int64), intent(in) :: id
-        integer, intent(out) :: c1, c2
+        type(term_state), intent(in) :: st   !! the terminal's state
+        integer(int64), intent(in) :: id   !! the line's id
+        integer, intent(out) :: c1, c2   !! the selected columns
         integer(int64) :: l1, l2
         integer :: a, b
         c1 = 1
@@ -991,7 +992,7 @@ contains
 
     !> Forget the cached row images (they are drawn again when next shown).
     subroutine clear_row_cache(st)
-        type(term_state), intent(inout) :: st
+        type(term_state), intent(inout) :: st   !! the terminal's state
         integer :: k
         if (.not. allocated(st%cache)) return
         do k = 1, size(st%cache)
@@ -1010,8 +1011,8 @@ contains
     !> takes the slot of one that scrolled out. Images are made at the
     !> screen's pixel ratio (2 on Retina displays), so text stays sharp.
     subroutine paint(st, p)
-        type(term_state), intent(inout) :: st
-        type(QPainter), intent(inout) :: p
+        type(term_state), intent(inout) :: st   !! the terminal's state
+        type(QPainter), intent(inout) :: p   !! active on the widget
         type(cell_t), allocatable :: cells(:)
         type(QPainter) :: ip
         integer(int64) :: top_id, id, cursor_id
@@ -1122,7 +1123,7 @@ contains
 
     !> The font for a cell: 0 regular, 1 bold, 2 italic, 3 bold italic.
     pure integer function font_index(cell)
-        type(cell_t), intent(in) :: cell
+        type(cell_t), intent(in) :: cell   !! the cell
         font_index = 0
         if (iand(cell%attr, ATTR_BOLD) /= 0) font_index = 1
         if (iand(cell%attr, ATTR_ITALIC) /= 0) font_index = font_index + 2
@@ -1132,10 +1133,10 @@ contains
     !> (x0, y0); columns sel1..sel2 are selected. The background is assumed
     !> filled with the default color already.
     subroutine draw_row(st, p, cells, sel1, sel2, x0, y0)
-        type(term_state), intent(in) :: st
-        type(QPainter), intent(inout) :: p
-        type(cell_t), intent(in) :: cells(:)
-        integer, intent(in) :: sel1, sel2, x0, y0
+        type(term_state), intent(in) :: st   !! the terminal's state
+        type(QPainter), intent(inout) :: p   !! the painter (on the widget or a row image)
+        type(cell_t), intent(in) :: cells(:)   !! the line
+        integer, intent(in) :: sel1, sel2, x0, y0   !! the selected columns, and the row's top-left corner
         integer :: fgs(size(cells)), bgs(size(cells))
         integer :: c, c0, k, x, cols, cur_font, dbg
         character(len=:), allocatable :: run
@@ -1215,7 +1216,7 @@ contains
     contains
         !> True if cell `b` can be drawn in the same drawText call as cell `a`.
         logical function same_run(a, b)
-            integer, intent(in) :: a, b
+            integer, intent(in) :: a, b   !! columns
             same_run = cells(b)%ch >= 32 .and. cells(b)%ch < 128 .and. cells(b)%mark1 == 0 .and. &
                        iand(cells(b)%attr, ATTR_WIDE_CONT) == 0 .and. fgs(b) == fgs(a) .and. &
                        font_index(cells(b)) == font_index(cells(a)) .and. &
@@ -1224,7 +1225,7 @@ contains
         end function same_run
         !> Underline and strike-through lines under cells a..b.
         subroutine decorate(a, b)
-            integer, intent(in) :: a, b
+            integer, intent(in) :: a, b   !! the first and last column
             integer :: x1, x2, yy
             if (iand(cells(a)%attr, ATTR_UNDERLINE + ATTR_STRIKE) == 0) return
             x1 = x0 + (a - 1) * st%cell_w
@@ -1244,7 +1245,7 @@ contains
 
     !> A cell's character and combining marks, as UTF-8.
     function cell_string(c) result(s)
-        type(cell_t), intent(in) :: c
+        type(cell_t), intent(in) :: c   !! the cell
         character(len=:), allocatable :: s
         s = utf8_encode(c%ch)
         if (c%mark1 /= 0) s = s // utf8_encode(c%mark1)
@@ -1257,7 +1258,7 @@ contains
     !> fterm's modifier bits from Qt's. On macOS Qt reports Cmd as Control
     !> and the Control key as Meta.
     integer function key_mods(qmods)
-        integer, intent(in) :: qmods
+        integer, intent(in) :: qmods   !! Qt keyboard modifiers
         key_mods = 0
         if (iand(qmods, Qt_ShiftModifier) /= 0) key_mods = ior(key_mods, MOD_SHIFT)
         if (iand(qmods, Qt_AltModifier) /= 0) key_mods = ior(key_mods, MOD_ALT)
@@ -1273,8 +1274,8 @@ contains
 
     !> Key slot (an event filter, so that Tab reaches the terminal).
     subroutine on_key(event, data)
-        type(QKeyEvent), intent(in) :: event
-        class(*), intent(inout), optional :: data
+        type(QKeyEvent), intent(in) :: event   !! the key event
+        class(*), intent(inout), optional :: data   !! the terminal's state (a term_state)
         select type (data)
         type is (term_state)
             call key_press(data, event)
@@ -1283,8 +1284,8 @@ contains
 
     !> A key press: copy and paste shortcuts, scrolling the view, or the bytes the key sends to the program.
     subroutine key_press(st, event)
-        type(term_state), intent(inout) :: st
-        type(QKeyEvent), intent(in) :: event
+        type(term_state), intent(inout) :: st   !! the terminal's state
+        type(QKeyEvent), intent(in) :: event   !! the key event
         integer :: key, mods
         character(len=:), allocatable :: text, bytes
         logical :: mac, copy_key, paste_key
@@ -1352,8 +1353,8 @@ contains
 
     !> Focus slot: show the cursor as a block, and tell the program if it asked (mode 1004).
     subroutine on_focus_in(reason, data)
-        integer, intent(in) :: reason
-        class(*), intent(inout), optional :: data
+        integer, intent(in) :: reason   !! why the focus changed (unused)
+        class(*), intent(inout), optional :: data   !! the terminal's state (a term_state)
         select type (data)
         type is (term_state)
             data%focused = .true.
@@ -1366,8 +1367,8 @@ contains
 
     !> Focus slot: show the cursor as an outline, and tell the program if it asked (mode 1004).
     subroutine on_focus_out(reason, data)
-        integer, intent(in) :: reason
-        class(*), intent(inout), optional :: data
+        integer, intent(in) :: reason   !! why the focus changed (unused)
+        class(*), intent(inout), optional :: data   !! the terminal's state (a term_state)
         select type (data)
         type is (term_state)
             data%focused = .false.
@@ -1379,7 +1380,7 @@ contains
 
     !> Timer slot: blink the cursor.
     subroutine on_blink(data)
-        class(*), intent(inout), optional :: data
+        class(*), intent(inout), optional :: data   !! the terminal's state (a term_state)
         select type (data)
         type is (term_state)
             data%blink_on = .not. data%blink_on
@@ -1392,8 +1393,8 @@ contains
 
     !> Put the selected text on the clipboard (`mode`: QClipboard_Clipboard or, on X11, QClipboard_Selection).
     subroutine set_clipboard(st, mode)
-        type(term_state), intent(in) :: st
-        integer, intent(in) :: mode
+        type(term_state), intent(in) :: st   !! the terminal's state
+        integer, intent(in) :: mode   !! QClipboard_Clipboard or QClipboard_Selection
         type(QClipboard) :: cb
         cb = QGuiApplication_clipboard()
         call cb%setText(selection_text(st), mode)
@@ -1401,8 +1402,8 @@ contains
 
     !> Send the clipboard's text to the program (bracketed if it asked), and show the bottom of the output.
     subroutine paste_from(st, mode)
-        type(term_state), intent(inout) :: st
-        integer, intent(in) :: mode
+        type(term_state), intent(inout) :: st   !! the terminal's state
+        integer, intent(in) :: mode   !! QClipboard_Clipboard or QClipboard_Selection
         type(QClipboard) :: cb
         character(len=:), allocatable :: text
         cb = QGuiApplication_clipboard()
@@ -1416,7 +1417,7 @@ contains
 
     !> The selected text: lines joined by LF, except where a line wrapped.
     function selection_text(st) result(s)
-        type(term_state), intent(in) :: st
+        type(term_state), intent(in) :: st   !! the terminal's state
         character(len=:), allocatable :: s
         type(cell_t), allocatable :: cells(:)
         integer(int64) :: l1, l2, id
@@ -1443,10 +1444,10 @@ contains
 
     !> The (line id, column) under a widget position, and the screen row.
     subroutine hit(st, x, y, id, col, row)
-        type(term_state), intent(in) :: st
-        real(c_double), intent(in) :: x, y
-        integer(int64), intent(out) :: id
-        integer, intent(out) :: col, row
+        type(term_state), intent(in) :: st   !! the terminal's state
+        real(c_double), intent(in) :: x, y   !! a position in the widget, in pixels
+        integer(int64), intent(out) :: id   !! the id of the line there
+        integer, intent(out) :: col, row   !! the column and screen row there
         associate (scr => st%session%screen)
             col = min(max(int((x - PAD) / st%cell_w) + 1, 1), scr%cols)
             row = min(max(int((y - PAD) / st%cell_h) + 1, 1), scr%rows)
@@ -1456,17 +1457,17 @@ contains
 
     !> True if mouse events go to the program (it asked, and Shift is not held).
     logical function reporting(st, qmods)
-        type(term_state), intent(in) :: st
-        integer, intent(in) :: qmods
+        type(term_state), intent(in) :: st   !! the terminal's state
+        integer, intent(in) :: qmods   !! Qt keyboard modifiers
         reporting = st%session%screen%mouse_mode /= MOUSE_OFF .and. iand(qmods, Qt_ShiftModifier) == 0
     end function reporting
 
     !> Send a mouse event to the program: `button` 0..2 (left, middle, right),
     !> 3 for a release in the old encoding, 64/65 for the wheel; `motion` adds 32.
     subroutine report_mouse(st, button, row, col, qmods, release, motion)
-        type(term_state), intent(inout) :: st
-        integer, intent(in) :: button, row, col, qmods
-        logical, intent(in) :: release, motion
+        type(term_state), intent(inout) :: st   !! the terminal's state
+        integer, intent(in) :: button, row, col, qmods   !! the button code, the cell, and Qt keyboard modifiers
+        logical, intent(in) :: release, motion   !! a release, a motion
         integer :: b
         character(len=16) :: buf
         b = button
@@ -1486,7 +1487,7 @@ contains
 
     !> The mouse-report button number of a Qt button (0 left, 1 middle, 2 right; -1 other).
     integer function button_code(qbutton)
-        integer, intent(in) :: qbutton
+        integer, intent(in) :: qbutton   !! a Qt mouse button
         select case (qbutton)
         case (Qt_LeftButton)
             button_code = 0
@@ -1508,8 +1509,8 @@ contains
 
     !> Mouse slot: report the press to the program, or start a selection (or paste, with the middle button on Linux).
     subroutine on_mouse_press(event, data)
-        type(QMouseEvent), intent(in) :: event
-        class(*), intent(inout), optional :: data
+        type(QMouseEvent), intent(in) :: event   !! the mouse event
+        class(*), intent(inout), optional :: data   !! the terminal's state (a term_state)
         integer(int64) :: id
         integer :: col, row, b
         select type (data)
@@ -1549,8 +1550,8 @@ contains
 
     !> Mouse slot: a double click selects a word.
     subroutine on_mouse_double(event, data)
-        type(QMouseEvent), intent(in) :: event
-        class(*), intent(inout), optional :: data
+        type(QMouseEvent), intent(in) :: event   !! the mouse event
+        class(*), intent(inout), optional :: data   !! the terminal's state (a term_state)
         integer(int64) :: id
         integer :: col, row
         select type (data)
@@ -1573,8 +1574,8 @@ contains
 
     !> Mouse slot: report the motion to the program, or extend the selection (scrolling at the edges).
     subroutine on_mouse_move(event, data)
-        type(QMouseEvent), intent(in) :: event
-        class(*), intent(inout), optional :: data
+        type(QMouseEvent), intent(in) :: event   !! the mouse event
+        class(*), intent(inout), optional :: data   !! the terminal's state (a term_state)
         integer(int64) :: id
         integer :: col, row, b
         select type (data)
@@ -1610,8 +1611,8 @@ contains
 
     !> Mouse slot: report the release, or finish the selection (and, on X11, put it in the selection clipboard).
     subroutine on_mouse_release(event, data)
-        type(QMouseEvent), intent(in) :: event
-        class(*), intent(inout), optional :: data
+        type(QMouseEvent), intent(in) :: event   !! the mouse event
+        class(*), intent(inout), optional :: data   !! the terminal's state (a term_state)
         integer(int64) :: id
         integer :: col, row
         select type (data)
@@ -1632,8 +1633,8 @@ contains
 
     !> Scroll the view by n lines (positive: back into the scrollback).
     subroutine scroll_view(st, n)
-        type(term_state), intent(inout) :: st
-        integer, intent(in) :: n
+        type(term_state), intent(inout) :: st   !! the terminal's state
+        integer, intent(in) :: n   !! lines (positive: back into the scrollback)
         integer :: v
         v = min(max(st%view_offset + n, 0), st%session%screen%sb_count)
         if (st%session%screen%alt) v = 0
@@ -1653,9 +1654,9 @@ contains
     !> left over is kept in `rest_px` and `rest_angle`; turning back drops it,
     !> so a change of direction takes effect at once.
     pure subroutine wheel_lines(rest_px, rest_angle, pixel_dy, angle_dy, cell_h, lines)
-        integer, intent(inout) :: rest_px, rest_angle
-        integer, intent(in) :: pixel_dy, angle_dy, cell_h
-        integer, intent(out) :: lines
+        integer, intent(inout) :: rest_px, rest_angle   !! pixels and angle (x3) not yet scrolled
+        integer, intent(in) :: pixel_dy, angle_dy, cell_h   !! the event's pixel and angle deltas, and a line's height
+        integer, intent(out) :: lines   !! lines to scroll (positive: back, up)
         integer :: a
         lines = 0
         if (pixel_dy /= 0) then
@@ -1676,8 +1677,8 @@ contains
 
     !> Wheel slot: scroll the view, or send the program wheel reports or arrow keys, one step at a time.
     subroutine on_wheel(event, data)
-        type(QWheelEvent), intent(in) :: event
-        class(*), intent(inout), optional :: data
+        type(QWheelEvent), intent(in) :: event   !! the wheel event
+        class(*), intent(inout), optional :: data   !! the terminal's state (a term_state)
         integer(int64) :: id
         integer :: lines, i, col, row
         type(QPoint) :: pd

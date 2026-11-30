@@ -57,40 +57,40 @@ module fterm_vt
         subroutine vt_print_iface(self, cp)
             import :: vt_handler, int32
             implicit none
-            class(vt_handler), intent(inout) :: self
-            integer(int32), intent(in) :: cp
+            class(vt_handler), intent(inout) :: self   !! the handler
+            integer(int32), intent(in) :: cp   !! the character (a code point)
         end subroutine vt_print_iface
         !> Execute a C0 control.
         subroutine vt_execute_iface(self, code)
             import :: vt_handler
             implicit none
-            class(vt_handler), intent(inout) :: self
-            integer, intent(in) :: code
+            class(vt_handler), intent(inout) :: self   !! the handler
+            integer, intent(in) :: code   !! the control, 0..31
         end subroutine vt_execute_iface
         !> Dispatch a CSI sequence.
         subroutine vt_csi_iface(self, prefix, params, intermediates, final)
             import :: vt_handler, vt_params
             implicit none
-            class(vt_handler), intent(inout) :: self
-            character, intent(in) :: prefix
-            type(vt_params), intent(in) :: params
-            character(len=*), intent(in) :: intermediates
-            character, intent(in) :: final
+            class(vt_handler), intent(inout) :: self   !! the handler
+            character, intent(in) :: prefix   !! '?', '>', '<', '=' or a blank
+            type(vt_params), intent(in) :: params   !! the parameters
+            character(len=*), intent(in) :: intermediates   !! the intermediate bytes (0x20..0x2F)
+            character, intent(in) :: final   !! the final byte
         end subroutine vt_csi_iface
         !> Dispatch an ESC sequence.
         subroutine vt_esc_iface(self, intermediates, final)
             import :: vt_handler
             implicit none
-            class(vt_handler), intent(inout) :: self
-            character(len=*), intent(in) :: intermediates
-            character, intent(in) :: final
+            class(vt_handler), intent(inout) :: self   !! the handler
+            character(len=*), intent(in) :: intermediates   !! the intermediate bytes (0x20..0x2F)
+            character, intent(in) :: final   !! the final byte
         end subroutine vt_esc_iface
         !> Dispatch an OSC string.
         subroutine vt_osc_iface(self, text)
             import :: vt_handler
             implicit none
-            class(vt_handler), intent(inout) :: self
-            character(len=*), intent(in) :: text
+            class(vt_handler), intent(inout) :: self   !! the handler
+            character(len=*), intent(in) :: text   !! the string, without ESC ] and its terminator
         end subroutine vt_osc_iface
     end interface
 
@@ -117,9 +117,9 @@ contains
     !> treat 0 like a missing parameter, pass `zero_is_default=.false.` for
     !> those that don't).
     pure integer function params_get(self, i, default, zero_is_default)
-        class(vt_params), intent(in) :: self
-        integer, intent(in) :: i, default
-        logical, intent(in), optional :: zero_is_default
+        class(vt_params), intent(in) :: self   !! the parameters
+        integer, intent(in) :: i, default   !! which parameter (1-based), and the value if it is missing
+        logical, intent(in), optional :: zero_is_default   !! treat 0 as missing (default: true)
         logical :: zd
         zd = .true.
         if (present(zero_is_default)) zd = zero_is_default
@@ -132,7 +132,7 @@ contains
 
     !> Back to the ground state, forgetting any partial sequence.
     subroutine parser_reset(self)
-        class(vt_parser), intent(inout) :: self
+        class(vt_parser), intent(inout) :: self   !! the parser
         self%state = S_GROUND
         call self%utf8%reset()
         call clear(self)
@@ -140,7 +140,7 @@ contains
 
     !> Forget the parameters, prefix and intermediates of a sequence (vt100.net: clear).
     subroutine clear(self)
-        type(vt_parser), intent(inout) :: self
+        type(vt_parser), intent(inout) :: self   !! the parser
         self%params = vt_params()
         self%in_param = .false.
         self%prefix = ' '
@@ -151,8 +151,8 @@ contains
 
     !> Keep an intermediate byte (vt100.net: collect); more than two mark the sequence as invalid.
     subroutine collect(self, c)
-        type(vt_parser), intent(inout) :: self
-        character, intent(in) :: c
+        type(vt_parser), intent(inout) :: self   !! the parser
+        character, intent(in) :: c   !! the intermediate byte
         if (self%ninter < len(self%inter)) then
             self%ninter = self%ninter + 1
             self%inter(self%ninter:self%ninter) = c
@@ -163,8 +163,8 @@ contains
 
     !> A parameter byte: a digit, ';' or ':'.
     subroutine param(self, b)
-        type(vt_parser), intent(inout) :: self
-        integer, intent(in) :: b
+        type(vt_parser), intent(inout) :: self   !! the parser
+        integer, intent(in) :: b   !! the byte: a digit, ';' or ':'
         integer :: n
         if (self%params%n == 0) self%params%n = 1      ! the first parameter starts implicitly
         n = self%params%n
@@ -184,9 +184,9 @@ contains
 
     !> Hand a complete CSI sequence to the handler (unless it was invalid).
     subroutine csi_dispatch(self, h, b)
-        type(vt_parser), intent(inout) :: self
-        class(vt_handler), intent(inout) :: h
-        integer, intent(in) :: b
+        type(vt_parser), intent(inout) :: self   !! the parser
+        class(vt_handler), intent(inout) :: h   !! the handler
+        integer, intent(in) :: b   !! the final byte
         if (self%inter_overflow) return
         self%params%n = min(self%params%n, VT_MAX_PARAMS)
         call h%vt_csi(self%prefix, self%params, self%inter(1:self%ninter), achar(b))
@@ -194,8 +194,8 @@ contains
 
     !> Add a byte to the OSC string (cut at VT_MAX_OSC bytes).
     subroutine osc_put(self, b)
-        type(vt_parser), intent(inout) :: self
-        integer, intent(in) :: b
+        type(vt_parser), intent(inout) :: self   !! the parser
+        integer, intent(in) :: b   !! the byte
         if (self%nosc < VT_MAX_OSC) then
             self%nosc = self%nosc + 1
             self%osc(self%nosc:self%nosc) = achar(b)
@@ -204,9 +204,9 @@ contains
 
     !> Feed bytes to the parser, which calls the handler's procedures.
     subroutine parser_feed(self, bytes, h)
-        class(vt_parser), intent(inout) :: self
-        character(len=*), intent(in) :: bytes
-        class(vt_handler), intent(inout) :: h
+        class(vt_parser), intent(inout) :: self   !! the parser
+        character(len=*), intent(in) :: bytes   !! the program's output
+        class(vt_handler), intent(inout) :: h   !! receives the actions
         integer :: i
         do i = 1, len(bytes)
             call step(self, iachar(bytes(i:i)), h)
@@ -215,9 +215,9 @@ contains
 
     !> One byte.
     subroutine step(self, b, h)
-        type(vt_parser), intent(inout) :: self
-        integer, intent(in) :: b
-        class(vt_handler), intent(inout) :: h
+        type(vt_parser), intent(inout) :: self   !! the parser
+        integer, intent(in) :: b   !! the byte
+        class(vt_handler), intent(inout) :: h   !! receives the actions
         integer(int32) :: cps(2)
         integer :: n, k
 

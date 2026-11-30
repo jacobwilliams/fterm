@@ -124,9 +124,10 @@ module fterm_pty
         !> forkpty(3): a new pseudo-terminal and a child process on its slave side (pid 0 in the child).
         function c_forkpty(amaster, name, termp, winp) result(pid) bind(C, name='forkpty')
             import :: c_int, c_ptr, winsize_t
-            integer(c_int), intent(out) :: amaster
+            integer(c_int), intent(out) :: amaster   !! the master descriptor
             type(c_ptr), value :: name, termp
-            type(winsize_t), intent(in) :: winp
+                !! the slave's name (null: not wanted) and its termios settings (null: the defaults)
+            type(winsize_t), intent(in) :: winp   !! the terminal size
             integer(c_int) :: pid
         end function c_forkpty
         ! <unistd.h>
@@ -134,40 +135,41 @@ module fterm_pty
         function c_execvp(file, argv) result(r) bind(C, name='execvp')
             import :: c_int, c_char, c_ptr
             character(kind=c_char), intent(in) :: file(*)
-            type(c_ptr), intent(in) :: argv(*)
+                !! the program (NUL-terminated), searched in PATH unless it has a slash
+            type(c_ptr), intent(in) :: argv(*)   !! the arguments, argv[0] first, ended by a null pointer
             integer(c_int) :: r
         end function c_execvp
         !> _exit(2): end the process at once (no atexit handlers, no buffer flushing: safe in a forked child).
         subroutine c_exit_now(status) bind(C, name='_exit')
             import :: c_int
-            integer(c_int), value :: status
+            integer(c_int), value :: status   !! the exit status
         end subroutine c_exit_now
         !> chdir(2): change the working directory.
         function c_chdir(path) result(r) bind(C, name='chdir')
             import :: c_int, c_char
-            character(kind=c_char), intent(in) :: path(*)
+            character(kind=c_char), intent(in) :: path(*)   !! the directory (NUL-terminated)
             integer(c_int) :: r
         end function c_chdir
         !> close(2): close a file descriptor.
         function c_close(fd) result(r) bind(C, name='close')
             import :: c_int
-            integer(c_int), value :: fd
+            integer(c_int), value :: fd   !! the descriptor
             integer(c_int) :: r
         end function c_close
         !> read(2): up to `count` bytes; the number read, 0 at end of file, -1 on error (see fterm_errno).
         function c_read(fd, buf, count) result(n) bind(C, name='read')
             import :: c_int, c_char, c_size_t, c_long
-            integer(c_int), value :: fd
-            character(kind=c_char), intent(out) :: buf(*)
-            integer(c_size_t), value :: count
+            integer(c_int), value :: fd   !! the descriptor
+            character(kind=c_char), intent(out) :: buf(*)   !! receives the bytes
+            integer(c_size_t), value :: count   !! the most bytes to read
             integer(c_long) :: n                     !! ssize_t
         end function c_read
         !> write(2): up to `count` bytes; the number written, -1 on error (see fterm_errno).
         function c_write(fd, buf, count) result(n) bind(C, name='write')
             import :: c_int, c_char, c_size_t, c_long
-            integer(c_int), value :: fd
-            character(kind=c_char), intent(in) :: buf(*)
-            integer(c_size_t), value :: count
+            integer(c_int), value :: fd   !! the descriptor
+            character(kind=c_char), intent(in) :: buf(*)   !! the bytes
+            integer(c_size_t), value :: count   !! the number of bytes
             integer(c_long) :: n
         end function c_write
         !> usleep(3): sleep for `usec` microseconds.
@@ -180,21 +182,21 @@ module fterm_pty
         !> waitpid(2): the exit status of child `pid` (with WNOHANG: 0 if it is still running).
         function c_waitpid(pid, status, options) result(r) bind(C, name='waitpid')
             import :: c_int
-            integer(c_int), value :: pid, options
-            integer(c_int), intent(out) :: status
+            integer(c_int), value :: pid, options   !! the child, and options (WNOHANG: do not wait)
+            integer(c_int), intent(out) :: status   !! the wait status (see decode_status)
             integer(c_int) :: r
         end function c_waitpid
         ! <signal.h>
         !> kill(2): send signal `sig` to process `pid` (a negative pid: its process group).
         function c_kill(pid, sig) result(r) bind(C, name='kill')
             import :: c_int
-            integer(c_int), value :: pid, sig
+            integer(c_int), value :: pid, sig   !! the process (negative: a process group) and the signal
             integer(c_int) :: r
         end function c_kill
         !> signal(3): set how signal `sig` is handled; returns the previous handler.
         function c_signal(sig, handler) result(old) bind(C, name='signal')
             import :: c_int, c_funptr
-            integer(c_int), value :: sig
+            integer(c_int), value :: sig   !! the signal
             type(c_funptr), value :: handler        !! SIG_DFL is a null function pointer
             type(c_funptr) :: old
         end function c_signal
@@ -202,29 +204,29 @@ module fterm_pty
         !> setenv(3): set an environment variable (replacing it if `overwrite` is nonzero).
         function c_setenv(name, value, overwrite) result(r) bind(C, name='setenv')
             import :: c_int, c_char
-            character(kind=c_char), intent(in) :: name(*), value(*)
-            integer(c_int), value :: overwrite
+            character(kind=c_char), intent(in) :: name(*), value(*)   !! the variable's name and value (NUL-terminated)
+            integer(c_int), value :: overwrite   !! nonzero: replace an existing value
             integer(c_int) :: r
         end function c_setenv
         !> unsetenv(3): remove an environment variable.
         function c_unsetenv(name) result(r) bind(C, name='unsetenv')
             import :: c_int, c_char
-            character(kind=c_char), intent(in) :: name(*)
+            character(kind=c_char), intent(in) :: name(*)   !! the variable's name (NUL-terminated)
             integer(c_int) :: r
         end function c_unsetenv
         ! fterm_pty_c.c
         !> ioctl(2) with one pointer argument, through the C wrapper in fterm_pty_c.c (ioctl is variadic).
         function fterm_ioctl(fd, request, arg) result(r) bind(C, name='fterm_ioctl')
             import :: c_int, c_long, c_ptr
-            integer(c_int), value :: fd
+            integer(c_int), value :: fd   !! the descriptor
             integer(c_long), value :: request        !! unsigned long
-            type(c_ptr), value :: arg
+            type(c_ptr), value :: arg   !! the request's argument (e.g. a struct winsize)
             integer(c_int) :: r
         end function fterm_ioctl
         !> fcntl(2) with one int argument, through the C wrapper in fterm_pty_c.c (fcntl is variadic).
         function fterm_fcntl(fd, cmd, arg) result(r) bind(C, name='fterm_fcntl')
             import :: c_int
-            integer(c_int), value :: fd, cmd, arg
+            integer(c_int), value :: fd, cmd, arg   !! the descriptor, the command (F_GETFL, F_SETFL, F_SETFD) and its argument
             integer(c_int) :: r
         end function fterm_fcntl
         !> The calling thread's errno, through the C wrapper in fterm_pty_c.c (errno is a macro).
@@ -307,22 +309,22 @@ module fterm_pty
         function create_pc_fn(size, input, output, flags, pc) result(hr) bind(C)
             import :: c_int32_t, c_intptr_t, c_ptr
             integer(c_int32_t), value :: size        !! COORD
-            integer(c_intptr_t), value :: input, output
-            integer(c_int32_t), value :: flags
-            type(c_ptr), intent(out) :: pc
+            integer(c_intptr_t), value :: input, output   !! the pipes the console reads keys from and writes output to
+            integer(c_int32_t), value :: flags   !! 0
+            type(c_ptr), intent(out) :: pc   !! the new pseudo console (HPCON)
             integer(c_int32_t) :: hr
         end function create_pc_fn
         !> ResizePseudoConsole: change a pseudo console's size.
         function resize_pc_fn(pc, size) result(hr) bind(C)
             import :: c_int32_t, c_ptr
-            type(c_ptr), value :: pc
-            integer(c_int32_t), value :: size
+            type(c_ptr), value :: pc   !! the pseudo console (HPCON)
+            integer(c_int32_t), value :: size   !! the new size, a COORD (columns + 65536 rows)
             integer(c_int32_t) :: hr
         end function resize_pc_fn
         !> ClosePseudoConsole: close a pseudo console (which ends its output).
         subroutine close_pc_fn(pc) bind(C)
             import :: c_ptr
-            type(c_ptr), value :: pc
+            type(c_ptr), value :: pc   !! the pseudo console (HPCON)
         end subroutine close_pc_fn
     end interface
 
@@ -331,91 +333,93 @@ module fterm_pty
         !> CreatePipe: an anonymous pipe (read and write handles).
         function CreatePipe(read_pipe, write_pipe, attrs, size) result(ok) bind(C, name='CreatePipe')
             import :: c_intptr_t, c_ptr, c_int32_t, c_int
-            integer(c_intptr_t), intent(out) :: read_pipe, write_pipe
-            type(c_ptr), value :: attrs
-            integer(c_int32_t), value :: size
+            integer(c_intptr_t), intent(out) :: read_pipe, write_pipe   !! the read and write ends
+            type(c_ptr), value :: attrs   !! security attributes (null: not inherited)
+            integer(c_int32_t), value :: size   !! the buffer size (0: the default)
             integer(c_int) :: ok
         end function CreatePipe
         !> CreateNamedPipeW: the server end of a named pipe (here inbound and overlapped).
         function CreateNamedPipeW(name, open_mode, pipe_mode, max_instances, out_size, in_size, timeout, attrs) &
             result(h) bind(C, name='CreateNamedPipeW')
             import :: c_int16_t, c_int32_t, c_ptr, c_intptr_t
-            integer(c_int16_t), intent(in) :: name(*)
+            integer(c_int16_t), intent(in) :: name(*)   !! the pipe's name, \\.\pipe\..., UTF-16
             integer(c_int32_t), value :: open_mode, pipe_mode, max_instances, out_size, in_size, timeout
-            type(c_ptr), value :: attrs
+                !! PIPE_ACCESS_* and FILE_FLAG_* flags, PIPE_* flags, instances, buffer sizes, default timeout
+            type(c_ptr), value :: attrs   !! security attributes (null: the defaults)
             integer(c_intptr_t) :: h
         end function CreateNamedPipeW
         !> CreateFileW: open a file or device (here the client end of the named pipe).
         function CreateFileW(name, access, share, attrs, disposition, flags, template) result(h) &
             bind(C, name='CreateFileW')
             import :: c_int16_t, c_int32_t, c_ptr, c_intptr_t
-            integer(c_int16_t), intent(in) :: name(*)
-            integer(c_int32_t), value :: access, share
-            type(c_ptr), value :: attrs
-            integer(c_int32_t), value :: disposition, flags
-            integer(c_intptr_t), value :: template
+            integer(c_int16_t), intent(in) :: name(*)   !! the file or pipe name, UTF-16
+            integer(c_int32_t), value :: access, share   !! GENERIC_* access and FILE_SHARE_* sharing
+            type(c_ptr), value :: attrs   !! security attributes (null: the defaults)
+            integer(c_int32_t), value :: disposition, flags   !! OPEN_EXISTING etc., and FILE_FLAG_* / attributes
+            integer(c_intptr_t), value :: template   !! a template file (0: none)
             integer(c_intptr_t) :: h
         end function CreateFileW
         !> CreateEventW: an event object (here the OVERLAPPED read's event).
         function CreateEventW(attrs, manual_reset, initial_state, name) result(h) bind(C, name='CreateEventW')
             import :: c_ptr, c_int, c_intptr_t
-            type(c_ptr), value :: attrs
+            type(c_ptr), value :: attrs   !! security attributes (null: the defaults)
             integer(c_int), value :: manual_reset, initial_state
-            type(c_ptr), value :: name
+                !! nonzero: reset only by ResetEvent; nonzero: signaled at first
+            type(c_ptr), value :: name   !! the event's name (null: unnamed)
             integer(c_intptr_t) :: h
         end function CreateEventW
         !> ReadFile: start (overlapped) or do a read; nonzero if it completed at once.
         function ReadFile(h, buf, n, nread, ov) result(ok) bind(C, name='ReadFile')
             import :: c_intptr_t, c_ptr, c_int32_t, c_int
-            integer(c_intptr_t), value :: h
-            type(c_ptr), value :: buf
-            integer(c_int32_t), value :: n
-            type(c_ptr), value :: nread
-            type(c_ptr), value :: ov
+            integer(c_intptr_t), value :: h   !! the handle (here the output pipe)
+            type(c_ptr), value :: buf   !! receives the bytes (must stay in place until an overlapped read completes)
+            integer(c_int32_t), value :: n   !! the most bytes to read
+            type(c_ptr), value :: nread   !! receives the count (null for overlapped reads)
+            type(c_ptr), value :: ov   !! the OVERLAPPED (null: a synchronous read)
             integer(c_int) :: ok
         end function ReadFile
         !> WriteFile: write bytes to a handle (here the console's input pipe).
         function WriteFile(h, buf, n, written, ov) result(ok) bind(C, name='WriteFile')
             import :: c_intptr_t, c_char, c_int32_t, c_ptr, c_int
-            integer(c_intptr_t), value :: h
-            character(kind=c_char), intent(in) :: buf(*)
-            integer(c_int32_t), value :: n
-            integer(c_int32_t), intent(out) :: written
-            type(c_ptr), value :: ov
+            integer(c_intptr_t), value :: h   !! the handle (here the input pipe)
+            character(kind=c_char), intent(in) :: buf(*)   !! the bytes
+            integer(c_int32_t), value :: n   !! the number of bytes
+            integer(c_int32_t), intent(out) :: written   !! the number written
+            type(c_ptr), value :: ov   !! the OVERLAPPED (null: a synchronous write)
             integer(c_int) :: ok
         end function WriteFile
         !> GetOverlappedResult: the result of an overlapped read (`wait` = 0: do not wait for it).
         function GetOverlappedResult(h, ov, n, wait) result(ok) bind(C, name='GetOverlappedResult')
             import :: c_intptr_t, c_ptr, c_int32_t, c_int
-            integer(c_intptr_t), value :: h
-            type(c_ptr), value :: ov
-            integer(c_int32_t), intent(out) :: n
-            integer(c_int), value :: wait
+            integer(c_intptr_t), value :: h   !! the handle the operation is on
+            type(c_ptr), value :: ov   !! the operation's OVERLAPPED
+            integer(c_int32_t), intent(out) :: n   !! the bytes transferred
+            integer(c_int), value :: wait   !! nonzero: wait for the operation to complete
             integer(c_int) :: ok
         end function GetOverlappedResult
         !> CancelIoEx: cancel an overlapped operation in progress.
         function CancelIoEx(h, ov) result(ok) bind(C, name='CancelIoEx')
             import :: c_intptr_t, c_ptr, c_int
-            integer(c_intptr_t), value :: h
-            type(c_ptr), value :: ov
+            integer(c_intptr_t), value :: h   !! the handle
+            type(c_ptr), value :: ov   !! the operation to cancel (its OVERLAPPED)
             integer(c_int) :: ok
         end function CancelIoEx
         !> ResetEvent: set an event to non-signaled.
         function ResetEvent(h) result(ok) bind(C, name='ResetEvent')
             import :: c_intptr_t, c_int
-            integer(c_intptr_t), value :: h
+            integer(c_intptr_t), value :: h   !! the event
             integer(c_int) :: ok
         end function ResetEvent
         !> SetEvent: set an event to signaled.
         function SetEvent(h) result(ok) bind(C, name='SetEvent')
             import :: c_intptr_t, c_int
-            integer(c_intptr_t), value :: h
+            integer(c_intptr_t), value :: h   !! the event
             integer(c_int) :: ok
         end function SetEvent
         !> CloseHandle: close a handle.
         function CloseHandle(h) result(ok) bind(C, name='CloseHandle')
             import :: c_intptr_t, c_int
-            integer(c_intptr_t), value :: h
+            integer(c_intptr_t), value :: h   !! the handle
             integer(c_int) :: ok
         end function CloseHandle
         !> GetLastError: the calling thread's last Win32 error code.
@@ -427,74 +431,75 @@ module fterm_pty
         function InitializeProcThreadAttributeList(list, count, flags, size) result(ok) &
             bind(C, name='InitializeProcThreadAttributeList')
             import :: c_ptr, c_int32_t, c_size_t, c_int
-            type(c_ptr), value :: list
-            integer(c_int32_t), value :: count, flags
-            integer(c_size_t), intent(inout) :: size
+            type(c_ptr), value :: list   !! the list (null: only tell its size)
+            integer(c_int32_t), value :: count, flags   !! the number of attributes, and 0
+            integer(c_size_t), intent(inout) :: size   !! the list's size in bytes (in: available; out: needed)
             integer(c_int) :: ok
         end function InitializeProcThreadAttributeList
         !> UpdateProcThreadAttribute: set an attribute in a list (here the pseudo console).
         function UpdateProcThreadAttribute(list, flags, attribute, value, size, previous, return_size) result(ok) &
             bind(C, name='UpdateProcThreadAttribute')
             import :: c_ptr, c_int32_t, c_intptr_t, c_size_t, c_int
-            type(c_ptr), value :: list
-            integer(c_int32_t), value :: flags
-            integer(c_intptr_t), value :: attribute
-            type(c_ptr), value :: value
-            integer(c_size_t), value :: size
-            type(c_ptr), value :: previous, return_size
+            type(c_ptr), value :: list   !! the attribute list
+            integer(c_int32_t), value :: flags   !! 0
+            integer(c_intptr_t), value :: attribute   !! which attribute (PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE)
+            type(c_ptr), value :: value   !! its value (for the pseudo console: the HPCON itself)
+            integer(c_size_t), value :: size   !! the value's size in bytes
+            type(c_ptr), value :: previous, return_size   !! reserved: null
             integer(c_int) :: ok
         end function UpdateProcThreadAttribute
         !> DeleteProcThreadAttributeList: release an attribute list.
         subroutine DeleteProcThreadAttributeList(list) bind(C, name='DeleteProcThreadAttributeList')
             import :: c_ptr
-            type(c_ptr), value :: list
+            type(c_ptr), value :: list   !! the attribute list
         end subroutine DeleteProcThreadAttributeList
         !> CreateProcessW: start a process (here with STARTUPINFOEXW and the pseudo console attribute).
         function CreateProcessW(application, command_line, process_attrs, thread_attrs, inherit, flags, &
                                 environment, directory, startup, info) result(ok) bind(C, name='CreateProcessW')
             import :: c_ptr, c_int16_t, c_int, c_int32_t, startupinfoex_t, process_information_t
-            type(c_ptr), value :: application
+            type(c_ptr), value :: application   !! the program (null: the first word of the command line)
             integer(c_int16_t), intent(inout) :: command_line(*)   !! (CreateProcessW may modify it)
-            type(c_ptr), value :: process_attrs, thread_attrs
-            integer(c_int), value :: inherit
-            integer(c_int32_t), value :: flags
+            type(c_ptr), value :: process_attrs, thread_attrs   !! security attributes (null: the defaults)
+            integer(c_int), value :: inherit   !! nonzero: inherit inheritable handles
+            integer(c_int32_t), value :: flags   !! creation flags (EXTENDED_STARTUPINFO_PRESENT)
             type(c_ptr), value :: environment, directory
-            type(startupinfoex_t), intent(inout) :: startup
-            type(process_information_t), intent(out) :: info
+                !! the environment block (null: this process's) and the working directory (null: this one's)
+            type(startupinfoex_t), intent(inout) :: startup   !! STARTUPINFOEXW, with the attribute list
+            type(process_information_t), intent(out) :: info   !! the new process's and thread's handles and ids
             integer(c_int) :: ok
         end function CreateProcessW
         !> WaitForSingleObject: wait up to `ms` milliseconds for a handle (WAIT_OBJECT_0: signaled).
         function WaitForSingleObject(h, ms) result(r) bind(C, name='WaitForSingleObject')
             import :: c_intptr_t, c_int32_t
-            integer(c_intptr_t), value :: h
-            integer(c_int32_t), value :: ms
+            integer(c_intptr_t), value :: h   !! the handle to wait for
+            integer(c_int32_t), value :: ms   !! the longest wait in milliseconds (0: just check)
             integer(c_int32_t) :: r
         end function WaitForSingleObject
         !> GetExitCodeProcess: a process's exit code.
         function GetExitCodeProcess(h, code) result(ok) bind(C, name='GetExitCodeProcess')
             import :: c_intptr_t, c_int32_t, c_int
-            integer(c_intptr_t), value :: h
-            integer(c_int32_t), intent(out) :: code
+            integer(c_intptr_t), value :: h   !! the process
+            integer(c_int32_t), intent(out) :: code   !! its exit code (STILL_ACTIVE while it runs)
             integer(c_int) :: ok
         end function GetExitCodeProcess
         !> TerminateProcess: end a process with exit code `code`.
         function TerminateProcess(h, code) result(ok) bind(C, name='TerminateProcess')
             import :: c_intptr_t, c_int32_t, c_int
-            integer(c_intptr_t), value :: h
-            integer(c_int32_t), value :: code
+            integer(c_intptr_t), value :: h   !! the process
+            integer(c_int32_t), value :: code   !! its exit code
             integer(c_int) :: ok
         end function TerminateProcess
         !> GetModuleHandleW: the handle of a loaded DLL (here kernel32).
         function GetModuleHandleW(name) result(h) bind(C, name='GetModuleHandleW')
             import :: c_int16_t, c_intptr_t
-            integer(c_int16_t), intent(in) :: name(*)
+            integer(c_int16_t), intent(in) :: name(*)   !! the DLL's name, UTF-16
             integer(c_intptr_t) :: h
         end function GetModuleHandleW
         !> GetProcAddress: the address of a function exported by a DLL (null if it has none).
         function GetProcAddress(module, name) result(f) bind(C, name='GetProcAddress')
             import :: c_intptr_t, c_char, c_funptr
-            integer(c_intptr_t), value :: module
-            character(kind=c_char), intent(in) :: name(*)
+            integer(c_intptr_t), value :: module   !! the DLL (from GetModuleHandleW)
+            character(kind=c_char), intent(in) :: name(*)   !! the function's name (NUL-terminated, not UTF-16)
             type(c_funptr) :: f
         end function GetProcAddress
         !> GetCurrentProcessId: this process's id.
@@ -505,15 +510,15 @@ module fterm_pty
         !> GetEnvironmentVariableW: a variable's value; its length, 0 if it is not set.
         function GetEnvironmentVariableW(name, buf, size) result(n) bind(C, name='GetEnvironmentVariableW')
             import :: c_int16_t, c_int32_t
-            integer(c_int16_t), intent(in) :: name(*)
-            integer(c_int16_t), intent(out) :: buf(*)
-            integer(c_int32_t), value :: size
+            integer(c_int16_t), intent(in) :: name(*)   !! the variable's name, UTF-16
+            integer(c_int16_t), intent(out) :: buf(*)   !! receives the value, UTF-16
+            integer(c_int32_t), value :: size   !! the size of buf, in UTF-16 units
             integer(c_int32_t) :: n
         end function GetEnvironmentVariableW
         !> SetEnvironmentVariableW: set a variable in this process (a null value removes it).
         function SetEnvironmentVariableW(name, value) result(ok) bind(C, name='SetEnvironmentVariableW')
             import :: c_int16_t, c_ptr, c_int
-            integer(c_int16_t), intent(in) :: name(*)
+            integer(c_int16_t), intent(in) :: name(*)   !! the variable's name, UTF-16
             type(c_ptr), value :: value            !! NULL deletes the variable
             integer(c_int) :: ok
         end function SetEnvironmentVariableW
@@ -563,8 +568,8 @@ contains
 
     !> A NUL-terminated C copy of a Fortran string.
     subroutine to_c(str, cs)
-        character(len=*), intent(in) :: str
-        type(cstring), intent(out) :: cs
+        character(len=*), intent(in) :: str   !! the Fortran string
+        type(cstring), intent(out) :: cs   !! its NUL-terminated copy
         integer :: i
         allocate(cs%s(len(str) + 1))
         do i = 1, len(str)
@@ -575,9 +580,9 @@ contains
 
     !> The environment for the program: TERM and COLORTERM, then `env`.
     subroutine environment_list(env, names, values, unset)
-        character(len=*), intent(in), optional :: env(:)
-        type(cstring), allocatable, intent(out) :: names(:), values(:)
-        logical, allocatable, intent(out) :: unset(:)
+        character(len=*), intent(in), optional :: env(:)   !! "NAME=VALUE" items ("NAME" alone: remove the variable)
+        type(cstring), allocatable, intent(out) :: names(:), values(:)   !! the variables' names and values, as C strings
+        logical, allocatable, intent(out) :: unset(:)   !! true where the variable is to be removed
         integer :: i, n, k, eq
         character(len=:), allocatable :: item
         n = 2
@@ -608,7 +613,7 @@ contains
 
     !> The Fortran string of a C string made by to_c.
     function from_c(cs) result(s)
-        type(cstring), intent(in) :: cs
+        type(cstring), intent(in) :: cs   !! a C string made by to_c
         character(len=:), allocatable :: s
         integer :: i
         s = repeat(' ', size(cs%s) - 1)
@@ -619,7 +624,7 @@ contains
 
     !> True while the program's terminal is open (between spawn and close).
     logical function pty_is_open(self)
-        class(pty_t), intent(in) :: self
+        class(pty_t), intent(in) :: self   !! the pseudo-terminal
 #if defined(FTERM_WINDOWS)
         pty_is_open = associated(self%win)
 #else
@@ -646,14 +651,15 @@ contains
     !> set in the parent around the fork (and restored after it), rather than
     !> with setenv in the child, which may allocate.
     subroutine pty_spawn(self, program, args, cwd, env, rows, cols, stat, errmsg)
-        class(pty_t), intent(inout) :: self
-        character(len=*), intent(in) :: program
-        character(len=*), intent(in), optional :: args(:)
-        character(len=*), intent(in), optional :: cwd
+        class(pty_t), intent(inout) :: self   !! the pseudo-terminal
+        character(len=*), intent(in) :: program   !! the program to run (searched in PATH on Unix)
+        character(len=*), intent(in), optional :: args(:)   !! its arguments (each trimmed)
+        character(len=*), intent(in), optional :: cwd   !! its working directory (default: this process's)
         character(len=*), intent(in), optional :: env(:)
-        integer, intent(in), optional :: rows, cols
-        integer, intent(out), optional :: stat
-        character(len=:), allocatable, intent(out), optional :: errmsg
+            !! "NAME=VALUE" items for its environment ("NAME" alone: remove NAME)
+        integer, intent(in), optional :: rows, cols   !! the terminal size (default 24 x 80)
+        integer, intent(out), optional :: stat   !! 0 on success, else the system's error number
+        character(len=:), allocatable, intent(out), optional :: errmsg   !! what went wrong, on failure
         type(cstring), allocatable, target :: cargs(:)
         type(cstring) :: cprog, ccwd
         type(cstring), allocatable :: names(:), values(:)
@@ -743,7 +749,7 @@ contains
     contains
         !> Restore a signal's default handling (SIG_DFL) in the child.
         subroutine reset_signal(sig)
-            integer(c_int), intent(in) :: sig
+            integer(c_int), intent(in) :: sig   !! the signal
             type(c_funptr) :: old
             old = c_signal(sig, c_null_funptr)
         end subroutine reset_signal
@@ -751,8 +757,8 @@ contains
 
     !> Remember an environment variable (to restore it).
     subroutine save_var(name, v)
-        character(len=*), intent(in) :: name
-        type(saved_var), intent(out) :: v
+        character(len=*), intent(in) :: name   !! the variable's name
+        type(saved_var), intent(out) :: v   !! its name, and its value if it is set
         integer :: n, st
         v%name = name
         call get_environment_variable(name, length=n, status=st)
@@ -765,7 +771,7 @@ contains
 
     !> Put an environment variable back as save_var found it.
     subroutine restore_var(v)
-        type(saved_var), intent(in) :: v
+        type(saved_var), intent(in) :: v   !! what save_var saved
         type(cstring) :: cn, cv
         integer(c_int) :: r
         call to_c(v%name, cn)
@@ -780,8 +786,8 @@ contains
     !> Read what is available (without waiting): the bytes read, '' if there
     !> are none now. When the output has ended, `closed` becomes true.
     function pty_read(self, max_bytes) result(s)
-        class(pty_t), intent(inout) :: self
-        integer, intent(in), optional :: max_bytes
+        class(pty_t), intent(inout) :: self   !! the pseudo-terminal
+        integer, intent(in), optional :: max_bytes   !! the most bytes to return (default PTY_READ_SIZE)
         character(len=:), allocatable :: s
         character(kind=c_char), allocatable :: buf(:)
         integer(c_long) :: n
@@ -820,8 +826,8 @@ contains
     !> read its input either, so waiting here would deadlock. The caller
     !> keeps what was not written and sends it later (session_t queues it).
     integer function pty_write(self, bytes) result(done)
-        class(pty_t), intent(inout) :: self
-        character(len=*), intent(in) :: bytes
+        class(pty_t), intent(inout) :: self   !! the pseudo-terminal
+        character(len=*), intent(in) :: bytes   !! the bytes to send
         character(kind=c_char), allocatable :: buf(:)
         integer(c_long) :: n
         integer :: i
@@ -850,8 +856,8 @@ contains
 
     !> Tell the program the terminal's new size (it gets SIGWINCH).
     subroutine pty_resize(self, rows, cols)
-        class(pty_t), intent(inout) :: self
-        integer, intent(in) :: rows, cols
+        class(pty_t), intent(inout) :: self   !! the pseudo-terminal
+        integer, intent(in) :: rows, cols   !! the new size
         type(winsize_t), target :: ws
         integer(c_int) :: r
         if (.not. self%is_open()) return
@@ -864,7 +870,7 @@ contains
     !> macOS): the low 7 bits are 0 for a normal exit (code in bits 8..15),
     !> else the signal (0x7f marks a stopped child). Signals give 128 + signal.
     pure integer function decode_status(st)
-        integer(c_int), intent(in) :: st
+        integer(c_int), intent(in) :: st   !! the terminal's state
         integer :: low
         low = iand(int(st), 127)
         if (low == 0) then
@@ -879,7 +885,7 @@ contains
     !> True once the program has exited; its exit code is then in `exit_status`
     !> (128 + the signal number if a signal ended it).
     logical function pty_poll_exit(self)
-        class(pty_t), intent(inout) :: self
+        class(pty_t), intent(inout) :: self   !! the pseudo-terminal
         integer(c_int) :: st, r
         if (.not. self%exited .and. self%pid > 0) then
             do
@@ -903,7 +909,7 @@ contains
     !> Hang up the program: SIGHUP to its process group and to it, as when a
     !> terminal window closes.
     subroutine pty_kill(self)
-        class(pty_t), intent(inout) :: self
+        class(pty_t), intent(inout) :: self   !! the pseudo-terminal
         integer(c_int) :: r
         if (.not. self%is_open() .or. self%exited .or. self%pid <= 0) return
         r = c_kill(-self%pid, SIGHUP)
@@ -913,7 +919,7 @@ contains
     !> End the program if it still runs (SIGHUP, then SIGKILL after 0.1 s),
     !> and release the terminal.
     subroutine pty_close(self)
-        class(pty_t), intent(inout) :: self
+        class(pty_t), intent(inout) :: self   !! the pseudo-terminal
         integer :: i
         integer(c_int) :: r, st
         if (.not. self%is_open()) return
@@ -939,7 +945,7 @@ contains
 
     !> The master descriptor, to watch with QSocketNotifier; -1 if not open.
     integer(c_intptr_t) function pty_notify_handle(self)
-        class(pty_t), intent(in) :: self
+        class(pty_t), intent(in) :: self   !! the pseudo-terminal
         pty_notify_handle = int(self%fd, c_intptr_t)
     end function pty_notify_handle
 
@@ -949,7 +955,7 @@ contains
 
     !> UTF-16 (NUL-terminated) from UTF-8.
     function wide(s) result(w)
-        character(len=*), intent(in) :: s
+        character(len=*), intent(in) :: s   !! UTF-8 text
         integer(c_int16_t), allocatable :: w(:)
         integer :: i, n, b, cp, need
         allocate(w(2 * len(s) + 1))
@@ -991,7 +997,7 @@ contains
     contains
         !> Append one UTF-16 code unit.
         subroutine put(u)
-            integer, intent(in) :: u
+            integer, intent(in) :: u   !! a UTF-16 code unit, 0..65535
             n = n + 1
             if (u >= 32768) then
                 w(n) = int(u - 65536, c_int16_t)
@@ -1005,8 +1011,8 @@ contains
     !> the C runtime parse it: in double quotes if it has blanks or quotes,
     !> with backslashes doubled before a quote and quotes escaped.
     subroutine append_arg(cmd, a)
-        character(len=:), allocatable, intent(inout) :: cmd
-        character(len=*), intent(in) :: a
+        character(len=:), allocatable, intent(inout) :: cmd   !! the command line so far
+        character(len=*), intent(in) :: a   !! the argument to add
         integer :: i, bs
         if (len(cmd) > 0) cmd = cmd // ' '
         if (len(a) > 0 .and. scan(a, ' '//achar(9)//'"') == 0) then
@@ -1031,7 +1037,7 @@ contains
 
     !> COORD{X = cols, Y = rows}, as the 32-bit integer it is passed as.
     pure integer(c_int32_t) function coord(rows, cols)
-        integer, intent(in) :: rows, cols
+        integer, intent(in) :: rows, cols   !! the size
         coord = int(max(1, min(cols, 32767)), c_int32_t) + 65536_c_int32_t * int(max(1, min(rows, 32767)), c_int32_t)
     end function coord
 
@@ -1040,14 +1046,15 @@ contains
     !> environment (TERM, COLORTERM, `env`) is set in this process around
     !> CreateProcessW, which copies it, and restored after.
     subroutine pty_spawn(self, program, args, cwd, env, rows, cols, stat, errmsg)
-        class(pty_t), intent(inout) :: self
-        character(len=*), intent(in) :: program
-        character(len=*), intent(in), optional :: args(:)
-        character(len=*), intent(in), optional :: cwd
+        class(pty_t), intent(inout) :: self   !! the pseudo-terminal
+        character(len=*), intent(in) :: program   !! the program to run (searched in PATH on Unix)
+        character(len=*), intent(in), optional :: args(:)   !! its arguments (each trimmed)
+        character(len=*), intent(in), optional :: cwd   !! its working directory (default: this process's)
         character(len=*), intent(in), optional :: env(:)
-        integer, intent(in), optional :: rows, cols
-        integer, intent(out), optional :: stat
-        character(len=:), allocatable, intent(out), optional :: errmsg
+            !! "NAME=VALUE" items for its environment ("NAME" alone: remove NAME)
+        integer, intent(in), optional :: rows, cols   !! the terminal size (default 24 x 80)
+        integer, intent(out), optional :: stat   !! 0 on success, else the system's error number
+        character(len=:), allocatable, intent(out), optional :: errmsg   !! what went wrong, on failure
         type(win_pty_t), pointer :: w
         procedure(create_pc_fn), pointer :: create_pc
         type(c_funptr) :: f
@@ -1202,14 +1209,14 @@ contains
     contains
         !> Report a failed start through `stat` and `errmsg`.
         subroutine fail(code, msg)
-            integer(c_int32_t), intent(in) :: code
-            character(len=*), intent(in) :: msg
+            integer(c_int32_t), intent(in) :: code   !! the error number (for stat)
+            character(len=*), intent(in) :: msg   !! what went wrong (for errmsg)
             if (present(stat)) stat = int(code)
             if (present(errmsg)) errmsg = 'could not start '//program//': '//msg
         end subroutine fail
         !> Undo a failed start.
         subroutine cleanup(code)
-            integer(c_int32_t), intent(in), optional :: code
+            integer(c_int32_t), intent(in), optional :: code   !! the error number (default: GetLastError())
             integer(c_int32_t) :: e
             procedure(close_pc_fn), pointer :: close_pc
             if (present(code)) then
@@ -1234,7 +1241,7 @@ contains
 
     !> Start the next overlapped read (unless one is in progress, or data is waiting).
     subroutine start_read(w)
-        type(win_pty_t), target, intent(inout) :: w
+        type(win_pty_t), target, intent(inout) :: w   !! the Windows side of the pty
         integer(c_int) :: ok
         if (w%pending .or. w%broken .or. w%have > w%pos) return
         w%have = 0
@@ -1253,8 +1260,8 @@ contains
     !> Read what is available (without waiting): the bytes of the completed overlapped
     !> read, '' if it is still in progress. When the output has ended, `closed` becomes true.
     function pty_read(self, max_bytes) result(s)
-        class(pty_t), intent(inout) :: self
-        integer, intent(in), optional :: max_bytes
+        class(pty_t), intent(inout) :: self   !! the pseudo-terminal
+        integer, intent(in), optional :: max_bytes   !! the most bytes to return (default PTY_READ_SIZE)
         character(len=:), allocatable :: s
         integer(c_int32_t) :: n, e
         integer :: m, k, i
@@ -1295,8 +1302,8 @@ contains
 
     !> Send bytes to the program (WriteFile to the console's input pipe); the number written, -1 on failure.
     integer function pty_write(self, bytes) result(done)
-        class(pty_t), intent(inout) :: self
-        character(len=*), intent(in) :: bytes
+        class(pty_t), intent(inout) :: self   !! the pseudo-terminal
+        character(len=*), intent(in) :: bytes   !! the bytes to send
         character(kind=c_char), allocatable :: buf(:)
         integer(c_int32_t) :: n
         integer :: i
@@ -1317,8 +1324,8 @@ contains
 
     !> Tell the program the console's new size (ResizePseudoConsole).
     subroutine pty_resize(self, rows, cols)
-        class(pty_t), intent(inout) :: self
-        integer, intent(in) :: rows, cols
+        class(pty_t), intent(inout) :: self   !! the pseudo-terminal
+        integer, intent(in) :: rows, cols   !! the new size
         procedure(resize_pc_fn), pointer :: resize_pc
         integer(c_int32_t) :: hr
         if (.not. self%is_open()) return
@@ -1329,7 +1336,7 @@ contains
 
     !> True once the program has exited; its exit code is then in `exit_status`.
     logical function pty_poll_exit(self)
-        class(pty_t), intent(inout) :: self
+        class(pty_t), intent(inout) :: self   !! the pseudo-terminal
         integer(c_int32_t) :: code
         if (.not. self%exited .and. self%is_open()) then
             if (WaitForSingleObject(self%win%process, 0_c_int32_t) == WAIT_OBJECT_0) then
@@ -1346,7 +1353,7 @@ contains
 
     !> End the program (TerminateProcess: Windows has no hang-up signal).
     subroutine pty_kill(self)
-        class(pty_t), intent(inout) :: self
+        class(pty_t), intent(inout) :: self   !! the pseudo-terminal
         integer(c_int) :: ok
         if (.not. self%is_open() .or. self%exited) return
         ok = TerminateProcess(self%win%process, 1_c_int32_t)
@@ -1355,7 +1362,7 @@ contains
     !> End the program if it still runs, close the pseudo console (which
     !> ends its output: a program's exit alone does not), free everything.
     subroutine pty_close(self)
-        class(pty_t), intent(inout) :: self
+        class(pty_t), intent(inout) :: self   !! the pseudo-terminal
         procedure(close_pc_fn), pointer :: close_pc
         integer(c_int32_t) :: n
         integer(c_int) :: ok
@@ -1383,7 +1390,7 @@ contains
 
     !> The overlapped read's event, to watch with QWinEventNotifier; -1 if not open.
     integer(c_intptr_t) function pty_notify_handle(self)
-        class(pty_t), intent(in) :: self
+        class(pty_t), intent(in) :: self   !! the pseudo-terminal
         pty_notify_handle = -1
         if (self%is_open()) pty_notify_handle = self%win%ov%event
     end function pty_notify_handle

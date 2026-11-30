@@ -47,22 +47,22 @@ contains
 
     !> A session with a screen of `rows` x `cols` and `scrollback` lines of history.
     subroutine session_init(self, rows, cols, scrollback)
-        class(session_t), intent(inout) :: self
-        integer, intent(in) :: rows, cols
-        integer, intent(in), optional :: scrollback
+        class(session_t), intent(inout) :: self   !! the session
+        integer, intent(in) :: rows, cols   !! the screen size
+        integer, intent(in), optional :: scrollback   !! lines of scrollback kept
         call self%screen%init(rows, cols, scrollback)
     end subroutine session_init
 
     !> Start `program` with `args` in `cwd` on a terminal of the screen's size
     !> (see pty_t%spawn). `stat` is 0 on success.
     subroutine session_start(self, program, args, cwd, env, stat, errmsg)
-        class(session_t), intent(inout) :: self
-        character(len=*), intent(in) :: program
-        character(len=*), intent(in), optional :: args(:)
-        character(len=*), intent(in), optional :: cwd
-        character(len=*), intent(in), optional :: env(:)
-        integer, intent(out), optional :: stat
-        character(len=:), allocatable, intent(out), optional :: errmsg
+        class(session_t), intent(inout) :: self   !! the session
+        character(len=*), intent(in) :: program   !! the program to run
+        character(len=*), intent(in), optional :: args(:)   !! its arguments (each trimmed)
+        character(len=*), intent(in), optional :: cwd   !! its working directory
+        character(len=*), intent(in), optional :: env(:)   !! "NAME=VALUE" items for its environment
+        integer, intent(out), optional :: stat   !! 0 on success, else the system's error number
+        character(len=:), allocatable, intent(out), optional :: errmsg   !! what went wrong, on failure
         integer :: st
         if (.not. allocated(self%screen%lines)) call self%screen%init(24, 80)
         call self%close()
@@ -79,8 +79,8 @@ contains
     !> Output for the screen (from the program, or from a test). Replies the
     !> screen produces are sent to the program.
     subroutine session_feed(self, bytes)
-        class(session_t), intent(inout) :: self
-        character(len=*), intent(in) :: bytes
+        class(session_t), intent(inout) :: self   !! the session
+        character(len=*), intent(in) :: bytes   !! output for the screen
         call self%screen%feed(bytes)
         if (len(self%screen%response) > 0) call self%send(self%screen%take_response())
     end subroutine session_feed
@@ -88,7 +88,7 @@ contains
     !> Read and process the program's output that is available now (up to
     !> SESSION_PUMP_LIMIT bytes). True if there was any.
     logical function session_pump(self) result(got)
-        class(session_t), intent(inout) :: self
+        class(session_t), intent(inout) :: self   !! the session
         character(len=:), allocatable :: s
         integer :: total
         got = .false.
@@ -108,8 +108,8 @@ contains
     !> Send bytes to the program (keys, paste, replies). Never waits: what
     !> the program does not take now is queued (see `queue`).
     subroutine session_send(self, bytes)
-        class(session_t), intent(inout) :: self
-        character(len=*), intent(in) :: bytes
+        class(session_t), intent(inout) :: self   !! the session
+        character(len=*), intent(in) :: bytes   !! the bytes to send
         if (.not. self%pty%is_open() .or. self%finished) return
         if (.not. allocated(self%queue)) self%queue = ''
         if (len(self%queue) + len(bytes) > SESSION_QUEUE_LIMIT) return   ! the program is not reading
@@ -119,7 +119,7 @@ contains
 
     !> Write as much of the queued input as the program takes now.
     subroutine session_flush(self)
-        class(session_t), intent(inout) :: self
+        class(session_t), intent(inout) :: self   !! the session
         integer :: n
         if (.not. allocated(self%queue)) return
         if (len(self%queue) == 0) return
@@ -137,7 +137,7 @@ contains
 
     !> True while queued input waits for the program.
     logical function session_pending(self)
-        class(session_t), intent(in) :: self
+        class(session_t), intent(in) :: self   !! the session
         session_pending = .false.
         if (allocated(self%queue)) session_pending = len(self%queue) > 0
     end function session_pending
@@ -147,9 +147,9 @@ contains
     !> `notify_size` once it settles: the program (a shell redrawing its
     !> prompt) then redraws once, for the size the screen really has.
     subroutine session_resize(self, rows, cols, notify)
-        class(session_t), intent(inout) :: self
-        integer, intent(in) :: rows, cols
-        logical, intent(in), optional :: notify
+        class(session_t), intent(inout) :: self   !! the session
+        integer, intent(in) :: rows, cols   !! the new size
+        logical, intent(in), optional :: notify   !! tell the program now (default: true)
         logical :: tell
         tell = .true.
         if (present(notify)) tell = notify
@@ -159,7 +159,7 @@ contains
 
     !> Tell the program the screen's size (if it has changed since it was last told).
     subroutine session_notify_size(self)
-        class(session_t), intent(inout) :: self
+        class(session_t), intent(inout) :: self   !! the session
         if (.not. self%pty%is_open()) return
         if (self%told_rows == self%screen%rows .and. self%told_cols == self%screen%cols) return
         call self%pty%resize(self%screen%rows, self%screen%cols)
@@ -170,7 +170,7 @@ contains
     !> True when the program has just been found to have exited (once): its
     !> remaining output has been read, and `exit_status` is set.
     logical function session_check_exit(self) result(now)
-        class(session_t), intent(inout) :: self
+        class(session_t), intent(inout) :: self   !! the session
         logical :: got
         now = .false.
         if (.not. self%started .or. self%finished) return
@@ -183,13 +183,13 @@ contains
 
     !> True while a started program has not exited.
     logical function session_is_running(self)
-        class(session_t), intent(in) :: self
+        class(session_t), intent(in) :: self   !! the session
         session_is_running = self%started .and. .not. self%finished
     end function session_is_running
 
     !> End the program (if running) and close the terminal. The screen stays.
     subroutine session_close(self)
-        class(session_t), intent(inout) :: self
+        class(session_t), intent(inout) :: self   !! the session
         if (self%pty%is_open()) then
             call self%pty%close()
             if (self%started .and. .not. self%finished) then
