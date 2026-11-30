@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="media/logo.svg" width="128" height="128" alt="fterm logo: a prompt chevron and the Fortran F in a terminal window">
+</p>
+
 # fterm
 
 A terminal emulator library for Fortran programs:
