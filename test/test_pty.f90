@@ -17,6 +17,7 @@ program test_pty
     real :: t0
     logical :: got
     logical :: done
+    integer :: n
 
     if (platform() == PLATFORM_WINDOWS) then
         ! ---- Windows: cmd /c
@@ -70,6 +71,32 @@ program test_pty
     call p%kill()
     out = read_all(p, 5.0)
     call check(p%exited, 'kill ends the program')
+    call p%close()
+
+    ! ---- busy: a program other than the one started is in the foreground
+    call p%spawn('cat')
+    call nap()
+    call check(.not. p%busy(), 'busy: not the program itself')
+    call p%kill()
+    out = read_all(p, 5.0)
+    call p%close()
+    ! an interactive shell gives the terminal to each command it runs
+    call p%spawn('sh', [character(len=8) :: '-i'])
+    t0 = wall()
+    do while (wall() - t0 < 0.3)
+        call nap()
+    end do
+    call check(.not. p%busy(), 'busy: not a shell at its prompt')
+    n = p%write('sleep 1; exit'//achar(10))
+    got = .false.
+    t0 = wall()
+    do while (.not. got .and. wall() - t0 < 2.0)
+        got = p%busy()
+        call nap()
+    end do
+    call check(got, 'busy: a shell running a command')
+    out = read_all(p, 5.0)
+    call check(.not. p%busy(), 'busy: not after the program exits')
     call p%close()
 
     ! ---- a program that does not exist

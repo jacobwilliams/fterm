@@ -2,7 +2,9 @@
 !> The first tab runs the command line's program, or the user's shell
 !> ($SHELL, or /bin/sh; cmd.exe on Windows); new tabs run the shell. A tab
 !> is labeled with its program's title, and closes when its program exits;
-!> the window closes with the last tab.
+!> the window closes with the last tab. A spinner before a tab's label
+!> shows that its shell is running a command (QtfTerminal%isBusy), rather
+!> than waiting at its prompt.
 !>
 !>     pixi run example
 !>     (or: python build/dependencies/qt-fortran/tools/fpm_qt.py run --profile release --example terminal)
@@ -26,11 +28,21 @@ module terminal_slots
     real(c_double), parameter :: DEFAULT_SIZE = 13.0_c_double
     integer, parameter :: LABEL_MAX = 24        !! longer titles are cut in the tab (bytes)
 
+    ! the busy spinner: a character before the tab's label. (Not a tab icon:
+    ! the macOS style lays out tabs with icons badly, cutting the labels.)
+    integer, parameter :: SPIN_FRAMES = 10
+    character(len=3), parameter :: SPIN(0:SPIN_FRAMES - 1) = &   ! Braille dots (UTF-8, 3 bytes each)
+        ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏']
+    integer, parameter :: SPIN_MS = 80          !! a frame's time; tabs are checked as often
+    integer, parameter :: SPIN_DELAY = 4        !! frames busy before it shows (no flash for quick commands)
+
     type :: tab_t
         type(QtfTerminal) :: term
         type(app_state), pointer :: app => null()
         character(len=:), allocatable :: title
         logical :: open = .true.
+        integer :: busy_frames = 0              !! checks it has been busy for, in a row
+        logical :: spinning = .false.           !! the label has the spinner
     end type tab_t
 
     !> A tab_t, allocated on its own so that it stays put: its signals point at it.
@@ -45,6 +57,8 @@ module terminal_slots
         real(c_double) :: font_size = DEFAULT_SIZE
         character(len=:), allocatable :: shell
         character(len=1024), allocatable :: shell_args(:)
+        type(QTimer) :: timer
+        integer :: frame = 0
     end type app_state
 
 contains
@@ -92,6 +106,46 @@ contains
         call t%term%deleteLater()
         if (t%app%tabs%count() == 0) call QApplication_quit()
     end subroutine close_tab
+
+    ! ---- the busy spinner
+
+    !> Timer slot: turn the spinner in the tabs whose shell runs a command.
+    !> (Busy is polled: the system does not say when the foreground changes.)
+    subroutine on_tick(data)
+        class(*), intent(inout), optional :: data
+        type(tab_t), pointer :: t
+        integer :: k
+        logical :: was
+        select type (data)
+        type is (app_state)
+            data%frame = modulo(data%frame + 1, SPIN_FRAMES)
+            do k = 1, size(data%list)
+                t => data%list(k)%p
+                if (.not. t%open) cycle
+                was = t%spinning
+                if (t%term%isBusy()) then
+                    t%busy_frames = t%busy_frames + 1
+                else
+                    t%busy_frames = 0
+                end if
+                t%spinning = t%busy_frames >= SPIN_DELAY
+                if (t%spinning .or. was) call show_label(t)
+            end do
+        end select
+    end subroutine on_tick
+
+    !> Label tab `t` with its title, after the spinner's current frame if it is busy.
+    subroutine show_label(t)
+        type(tab_t), intent(in) :: t
+        integer :: i
+        i = tab_index(t)
+        if (i < 0) return
+        if (t%spinning) then
+            call t%app%tabs%setTabText(i, trim(SPIN(t%app%frame))//' '//tab_label(t%title))
+        else
+            call t%app%tabs%setTabText(i, tab_label(t%title))
+        end if
+    end subroutine show_label
 
     !> The index of tab `t` in the tab widget (-1: not there). Tabs can be
     !> dragged to another place, so it is looked up each time.
@@ -182,9 +236,9 @@ contains
             else
                 data%title = 'fterm'
             end if
+            call show_label(data)
             i = tab_index(data)
             if (i < 0) return
-            call data%app%tabs%setTabText(i, tab_label(data%title))
             call data%app%tabs%setTabToolTip(i, data%title)
             if (i == data%app%tabs%currentIndex()) call data%app%window%setWindowTitle(data%title)
         end select
@@ -427,6 +481,9 @@ program terminal
     call state%tabs%currentChanged%connect(on_current_changed, state)
     call state%tabs%tabCloseRequested%connect(on_close_requested, state)
     allocate(state%list(0))
+    state%timer = QTimer(state%window)
+    call state%timer%timeout%connect(on_tick, state)
+    call state%timer%start(SPIN_MS)
 
     ! menus: "Ctrl" in a shortcut is Cmd on macOS; elsewhere use Ctrl+Shift
     ! so that Ctrl+C, Ctrl+V, ... still reach the shell

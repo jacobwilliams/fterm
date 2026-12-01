@@ -40,6 +40,7 @@ module fterm_session
         procedure :: pending => session_pending
         procedure :: check_exit => session_check_exit
         procedure :: is_running => session_is_running
+        procedure :: busy => session_busy
         procedure :: close => session_close
     end type session_t
 
@@ -188,6 +189,14 @@ contains
         class(session_t), intent(in) :: self   !! the session
         session_is_running = self%started .and. .not. self%finished
     end function session_is_running
+
+    !> True while the program runs another in the foreground (a shell
+    !> running a command; see pty_t%busy). Always false on Windows.
+    logical function session_busy(self)
+        class(session_t), intent(in) :: self   !! the session
+        session_busy = self%is_running()
+        if (session_busy) session_busy = self%pty%busy()
+    end function session_busy
 
     !> End the program (if running) and close the terminal. The screen stays.
     subroutine session_close(self)

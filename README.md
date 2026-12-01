@@ -46,7 +46,7 @@ call term%setScrollbackLines(10000)
 ```
 
 It also has `feed` (show output without a program), `copy`, `paste`,
-`selectAll`, `selectedText`, `clear`, `scrollToBottom`, `isRunning`,
+`selectAll`, `selectedText`, `clear`, `scrollToBottom`, `isRunning`, `isBusy`,
 `exitStatus`, `terminate`, `setTerminalFont`, `rows`, `cols`, `screenText`,
 `title` and a `bell` signal.
 

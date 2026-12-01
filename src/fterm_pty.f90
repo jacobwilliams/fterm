@@ -186,6 +186,14 @@ module fterm_pty
             integer(c_int), intent(out) :: status   !! the wait status (see decode_status)
             integer(c_int) :: r
         end function c_waitpid
+        ! <unistd.h>
+        !> tcgetpgrp(3): the process group in the foreground of terminal `fd`
+        !> (here the master side: the same terminal); -1 on error.
+        function c_tcgetpgrp(fd) result(pgrp) bind(C, name='tcgetpgrp')
+            import :: c_int
+            integer(c_int), value :: fd   !! the terminal
+            integer(c_int) :: pgrp        !! pid_t
+        end function c_tcgetpgrp
         ! <signal.h>
         !> kill(2): send signal `sig` to process `pid` (a negative pid: its process group).
         function c_kill(pid, sig) result(r) bind(C, name='kill')
@@ -546,6 +554,7 @@ module fterm_pty
         procedure :: close => pty_close
         procedure :: notify_handle => pty_notify_handle
         procedure :: is_open => pty_is_open
+        procedure :: busy => pty_busy
     end type pty_t
 
     !> A NUL-terminated C string (a target for C pointers).
@@ -631,6 +640,29 @@ contains
         pty_is_open = self%fd >= 0
 #endif
     end function pty_is_open
+
+    !> True while another program than the one started runs in the
+    !> foreground: a shell is running a command, not waiting at its prompt.
+    !>
+    !> Unix: the program started leads its own process group (forkpty makes
+    !> it a session leader); a shell puts each command it runs in a new group
+    !> and makes that the terminal's foreground group (job control), and
+    !> takes the foreground back when the command ends. So the program is
+    !> busy when the foreground group is not its own.
+    !>
+    !> Windows: ConPTY does not tell; always false.
+    logical function pty_busy(self)
+        class(pty_t), intent(in) :: self   !! the pseudo-terminal
+#if defined(FTERM_WINDOWS)
+        pty_busy = .false.
+#else
+        integer(c_int) :: pgrp
+        pty_busy = .false.
+        if (self%fd < 0 .or. self%exited) return
+        pgrp = c_tcgetpgrp(self%fd)
+        pty_busy = pgrp > 0 .and. pgrp /= self%pid
+#endif
+    end function pty_busy
 
 #if !defined(FTERM_WINDOWS)
     ! ==================================================================

@@ -135,6 +135,7 @@ module fterm_widget
         procedure :: setScrollBarVisible => term_setScrollBarVisible
         procedure :: scrollBar => term_scrollBar
         procedure :: isRunning => term_isRunning
+        procedure :: isBusy => term_isBusy
         procedure :: exitStatus => term_exitStatus
         procedure :: terminate => term_terminate
         procedure :: rows => term_rows
@@ -557,6 +558,15 @@ contains
         term_isRunning = .false.
         if (associated(self%st)) term_isRunning = self%st%session%is_running()
     end function term_isRunning
+
+    !> True while the program runs another in the foreground: a shell is
+    !> running a command rather than waiting at its prompt. Poll it (there
+    !> is no signal: the system does not tell). Always false on Windows.
+    logical function term_isBusy(self)
+        class(QtfTerminal), intent(in) :: self   !! the terminal widget
+        term_isBusy = .false.
+        if (associated(self%st)) term_isBusy = self%st%session%busy()
+    end function term_isBusy
 
     !> The program's exit code, once it has finished.
     integer function term_exitStatus(self)
