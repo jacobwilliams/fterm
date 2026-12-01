@@ -13,6 +13,17 @@ module test_widget_slots
 
 contains
 
+    !> `s` without its blanks and line breaks.
+    function no_space(s) result(t)
+        character(len=*), intent(in) :: s   !! the text
+        character(len=:), allocatable :: t
+        integer :: k
+        t = ''
+        do k = 1, len(s)
+            if (index(' '//achar(10)//achar(13), s(k:k)) == 0) t = t//s(k:k)
+        end do
+    end function no_space
+
     subroutine on_title(title, data)
         character(len=*), intent(in) :: title
         class(*), intent(inout), optional :: data
@@ -63,6 +74,7 @@ program test_widget
     type(QScrollBar) :: bar
     type(QSize) :: hint
     logical :: ok
+    character(len=:), allocatable :: selected
 
     app = QApplication()
     win = QWidget()
@@ -132,10 +144,15 @@ program test_widget
     call check_int(log%bells, 1, 'bell emitted')
 
     ! ---- resize
+    call term%feed(CSI//'2J'//CSI//'H'//'first line'//achar(13)//achar(10)//repeat('w', 35)//'X'//achar(13)//achar(10))
+    call term%selectAll()
+    selected = no_space(term%selectedText())
     call term%setMinimumSize(30 * cw + 4 + bw, 6 * ch + 4)
     call term%setMaximumSize(30 * cw + 4 + bw, 6 * ch + 4)
     call settle()
     call check(term%cols() == 30 .and. term%rows() == 6, 'resized')
+    call check(index(selected, 'X') > 0 .and. no_space(term%selectedText()) == selected, &
+               'the selection is kept, with its text, across a reflowing resize')
 
     ! ---- the scroll bar follows the scrollback
     call term%clear()

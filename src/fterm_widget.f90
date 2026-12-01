@@ -786,11 +786,16 @@ contains
     subroutine apply_size(st)
         type(term_state), intent(inout) :: st   !! the terminal's state
         logical :: burst
+        type(mark_t) :: ends(2)
         associate (rows => st%want_rows, cols => st%want_cols)
             if (rows /= st%session%screen%rows .or. cols /= st%session%screen%cols) then
-                st%has_sel = .false.           ! (reflowing moves the text between lines)
-                st%selecting = .false.
-                call st%session%resize(rows, cols, notify=.false.)
+                ! the selection's ends move with their text as it is reflowed
+                ends = [mark_t(st%anchor_line, st%anchor_col), mark_t(st%cur_line, st%cur_col)]
+                call st%session%resize(rows, cols, notify=.false., marks=ends)
+                st%anchor_line = ends(1)%line
+                st%anchor_col = ends(1)%col
+                st%cur_line = ends(2)%line
+                st%cur_col = ends(2)%col
                 st%view_offset = min(st%view_offset, st%session%screen%sb_count)
                 call update_bar(st)
             end if

@@ -6,7 +6,7 @@
 !> Without `start`, a session is just a screen: `feed` it output directly.
 module fterm_session
 
-    use fterm_screen, only: screen_t
+    use fterm_screen, only: screen_t, mark_t
     use fterm_pty, only: pty_t
     implicit none
     private
@@ -146,14 +146,16 @@ contains
     !> While a window is being dragged, resize with notify=.false. and call
     !> `notify_size` once it settles: the program (a shell redrawing its
     !> prompt) then redraws once, for the size the screen really has.
-    subroutine session_resize(self, rows, cols, notify)
+    subroutine session_resize(self, rows, cols, notify, marks)
         class(session_t), intent(inout) :: self   !! the session
         integer, intent(in) :: rows, cols   !! the new size
         logical, intent(in), optional :: notify   !! tell the program now (default: true)
+        type(mark_t), intent(inout), optional :: marks(:)
+            !! positions moved with their characters (see screen_resize)
         logical :: tell
         tell = .true.
         if (present(notify)) tell = notify
-        if (rows /= self%screen%rows .or. cols /= self%screen%cols) call self%screen%resize(rows, cols)
+        if (rows /= self%screen%rows .or. cols /= self%screen%cols) call self%screen%resize(rows, cols, marks)
         if (tell) call self%notify_size()
     end subroutine session_resize
 

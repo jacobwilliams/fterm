@@ -52,6 +52,14 @@ module fterm_screen
         logical :: full = .false.                  !! a character was written in the last column
     end type line_t
 
+    !> A position in the text: a line id and a column. A resize moves marks
+    !> passed to it with their characters, as reflow moves the text (see
+    !> screen_resize); a selection's ends are kept this way.
+    type, public :: mark_t
+        integer(int64) :: line = 0                 !! the line's id
+        integer :: col = 1                         !! the column
+    end type mark_t
+
     !> What DECSC saves.
     type :: saved_cursor_t
         integer :: row = 1, col = 1
@@ -291,27 +299,50 @@ contains
     !>
     !> The alternate screen (full-screen programs, which redraw themselves)
     !> is only cut or padded.
-    subroutine screen_resize(self, rows, cols)
+    !>
+    !> `marks` (line ids and columns) are moved with their characters.
+    subroutine screen_resize(self, rows, cols, marks)
         class(screen_t), intent(inout) :: self   !! the screen
         integer, intent(in) :: rows, cols   !! the new size
-        integer :: nr, nc, shift, c
-        logical, allocatable :: tabs(:)
+        type(mark_t), intent(inout), optional :: marks(:)
+            !! positions to move with their characters (such as a selection's ends)
+        integer :: nr, nc, shift, c, q
+        logical, allocatable :: tabs(:), on_alt(:)
         type(line_t), allocatable :: main(:)
+        type(mark_t), allocatable :: sb_marks(:)
+        integer(int64), allocatable :: alt_row(:)
         nr = max(1, rows)
         nc = max(1, cols)
         if (nr == self%rows .and. nc == self%cols) return
         if (self%alt) then
+            ! marks on the screen are on the alternate screen, which is not
+            ! reflowed; those in the scrollback are reflowed with it
+            if (present(marks)) then
+                alt_row = marks%line - (self%sb_dropped + self%sb_count)
+                on_alt = alt_row > 0
+                sb_marks = pack(marks, .not. on_alt)
+            else
+                allocate(sb_marks(0), on_alt(0), alt_row(0))
+            end if
             ! the main screen is in `other`, its cursor saved by mode 1049
             call move_alloc(self%other, main)
-            call reflow(self, main, nr, nc, self%saved(0)%row, self%saved(0)%col, self%saved(0)%wrap_pending)
+            call reflow(self, main, nr, nc, self%saved(0)%row, self%saved(0)%col, self%saved(0)%wrap_pending, sb_marks)
             call move_alloc(main, self%other)
             shift = max(0, self%row - nr)
             call resize_lines(self, self%lines, nr, nc, shift, .false.)
             self%row = self%row - shift
             self%wrap_pending = .false.
+            if (present(marks)) then
+                marks = unpack(sb_marks, .not. on_alt, marks)
+                do q = 1, size(marks)
+                    if (.not. on_alt(q)) cycle
+                    marks(q)%line = self%sb_dropped + self%sb_count + max(1_int64, min(alt_row(q) - shift, int(nr, int64)))
+                    marks(q)%col = max(1, min(marks(q)%col, nc))
+                end do
+            end if
         else
             call move_alloc(self%lines, main)
-            call reflow(self, main, nr, nc, self%row, self%col, self%wrap_pending)
+            call reflow(self, main, nr, nc, self%row, self%col, self%wrap_pending, marks)
             call move_alloc(main, self%lines)
             call resize_lines(self, self%other, nr, nc, 0, .false.)
         end if
@@ -333,18 +364,36 @@ contains
     end subroutine screen_resize
 
     !> Reflow the scrollback and the main screen `lines` to nr x nc, moving
-    !> the cursor (row, col, pending) with its character.
-    subroutine reflow(self, lines, nr, nc, row, col, pending)
+    !> the cursor (row, col, pending) and the marks with their characters.
+    subroutine reflow(self, lines, nr, nc, row, col, pending, marks)
         type(screen_t), intent(inout) :: self   !! the screen
         type(line_t), allocatable, intent(inout) :: lines(:)   !! the main screen's lines (replaced by nr new ones)
         integer, intent(in) :: nr, nc   !! the new size
         integer, intent(inout) :: row, col   !! the cursor, moved with its character
         logical, intent(inout) :: pending   !! the cursor's pending wrap
+        type(mark_t), intent(inout), optional :: marks(:)   !! positions moved with their characters
         type(line_t), allocatable :: logical_lines(:), out(:)
         type(cell_t), allocatable :: buf(:)
         integer, allocatable :: kind(:)          !! 0: reflowed; 1, 2: a row of the cursor's line kept as it is (2: wrapped)
         integer :: nlog, nout, last, r, i, k, n, cur_log, cur_cell, top, out_row, out_col, cl_start, cl_end
         logical :: cur_pending, placed, prev_wrapped
+        ! the marks: their old line (1 = the oldest scrollback line), the logical
+        ! line and cell they fall in (0: none; < 0: that many lines below the
+        ! text), and their output line and column
+        integer, allocatable :: m_idx(:), m_log(:), m_cell(:), m_out(:), m_col(:)
+        integer :: nm, q
+        integer(int64) :: base
+
+        nm = 0
+        if (present(marks)) nm = size(marks)
+        allocate(m_idx(nm), m_log(nm), m_cell(nm), m_out(nm), m_col(nm))
+        do q = 1, nm
+            m_idx(q) = int(max(0_int64, min(marks(q)%line - self%sb_dropped, int(huge(1), int64))))
+        end do
+        m_log = 0
+        m_cell = 0
+        m_out = 0
+        m_col = 1
 
         ! ---- 1. the logical lines: scrollback, then the screen down to the
         ! cursor or the last row with text, whichever is lower
@@ -386,19 +435,20 @@ contains
         do i = 1, self%sb_count + last
             if (i <= self%sb_count) then
                 k = sb_slot(self, i)
-                call append(self%sb(k), .false.)
+                call append(self%sb(k), .false., i)
             else
                 r = i - self%sb_count
                 if (r >= cl_start .and. r <= cl_end) then
                     if (size(buf) > 0) call close_line()   ! what came before ends here
                     prev_wrapped = .false.
-                    call add_kept(lines(r), r == row)
+                    call add_kept(lines(r), r == row, i)
                 else
-                    call append(lines(r), .false.)
+                    call append(lines(r), .false., i)
                 end if
             end if
         end do
         if (size(buf) > 0 .or. nlog == 0) call close_line()
+        where (m_idx > self%sb_count + last) m_log = -(m_idx - (self%sb_count + last))
 
         ! ---- 2. wrap them again at nc columns
         allocate(out(max(16, nlog + 16)))
@@ -419,6 +469,16 @@ contains
         top = max(1, nout - nr + 1)
         if (out_row < top) top = out_row
         call clear_scrollback_keep_ids(self)
+        base = self%sb_dropped                  ! output line i becomes line id base + i
+        do q = 1, nm
+            if (m_log(q) > 0) then
+                marks(q)%line = base + m_out(q)
+                marks(q)%col = m_col(q)
+            else if (m_log(q) < 0) then         ! a blank row below the text
+                marks(q)%line = base + min(nout - m_log(q), top - 1 + nr)
+                marks(q)%col = max(1, min(marks(q)%col, nc))
+            end if
+        end do
         do i = 1, top - 1
             call push_line(self, out(i))
         end do
@@ -443,10 +503,11 @@ contains
     contains
 
         !> Add a physical line to the logical line being built.
-        subroutine append(line, has_cursor)
+        subroutine append(line, has_cursor, idx)
             type(line_t), intent(in) :: line   !! a physical line
             logical, intent(in) :: has_cursor   !! the cursor is on it
-            integer :: m
+            integer, intent(in) :: idx   !! its old line (1 = the oldest scrollback line)
+            integer :: m, q
             m = 0
             if (allocated(line%cells)) m = size(line%cells)
             ! a wide character that did not fit left a blank at the end of the
@@ -459,15 +520,22 @@ contains
                 cur_log = nlog + 1
                 cur_cell = size(buf) + col
             end if
+            do q = 1, nm
+                if (m_idx(q) /= idx) cycle
+                m_log(q) = nlog + 1
+                m_cell(q) = size(buf) + marks(q)%col
+            end do
             if (m > 0) buf = [buf, line%cells(1:m)]
             prev_wrapped = line%wrapped
             if (.not. line%wrapped) call close_line()
         end subroutine append
 
         !> A row of the cursor's line, kept as it is.
-        subroutine add_kept(line, has_cursor)
+        subroutine add_kept(line, has_cursor, idx)
             type(line_t), intent(in) :: line   !! a row of the cursor's line
             logical, intent(in) :: has_cursor   !! the cursor is on it
+            integer, intent(in) :: idx   !! its old line (1 = the oldest scrollback line)
+            integer :: q
             nlog = nlog + 1
             if (nlog > size(logical_lines)) call grow(logical_lines, nlog)
             if (nlog > size(kind)) kind = [kind, [(0, k = 1, size(logical_lines) - size(kind))]]
@@ -478,6 +546,11 @@ contains
                 cur_log = nlog
                 cur_cell = col
             end if
+            do q = 1, nm
+                if (m_idx(q) /= idx) cycle
+                m_log(q) = nlog
+                m_cell(q) = marks(q)%col
+            end do
         end subroutine add_kept
 
         !> The logical line in buf is complete: trim its trailing blanks.
@@ -503,7 +576,8 @@ contains
         subroutine split(i)
             integer, intent(in) :: i   !! the logical line
             type(cell_t), allocatable :: cells(:)
-            integer :: m, j, c, w, target
+            integer :: m, j, c, w, target, q
+            logical :: has_marks
             cells = logical_lines(i)%cells
             m = size(cells)
             if (kind(i) > 0) then                   ! a row of the cursor's line: cut or padded
@@ -515,6 +589,11 @@ contains
                 end if
                 out(nout)%wrapped = kind(i) == 2
                 out(nout)%full = logical_lines(i)%full .and. m <= nc
+                do q = 1, nm
+                    if (m_log(q) /= i) cycle
+                    m_out(q) = nout
+                    m_col(q) = max(1, min(m_cell(q), nc))
+                end do
                 if (i == cur_log) then
                     call place(nout, min(cur_cell, nc))
                     cur_pending = pending .and. cur_cell <= nc
@@ -529,6 +608,7 @@ contains
                     m = size(cells)
                 end if
             end if
+            has_marks = any(m_log == i)
             call new_out()
             c = 0
             placed = .false.
@@ -552,10 +632,25 @@ contains
                     c = 0
                 end if
                 if (target >= j .and. target < j + w) call place(nout, c + 1 + (target - j))
+                if (has_marks) then
+                    do q = 1, nm
+                        if (m_log(q) /= i .or. m_out(q) /= 0) cycle
+                        if (m_cell(q) < j .or. m_cell(q) >= j + w) cycle
+                        m_out(q) = nout
+                        m_col(q) = c + 1 + (m_cell(q) - j)
+                    end do
+                end if
                 out(nout)%cells(c + 1:c + w) = cells(j:j + w - 1)
                 c = c + w
                 j = j + w
             end do
+            if (has_marks) then                     ! marks past the text: as far past it as they were
+                do q = 1, nm
+                    if (m_log(q) /= i .or. m_out(q) /= 0) cycle
+                    m_out(q) = nout
+                    m_col(q) = max(1, min(nc, c + m_cell(q) - m))
+                end do
+            end if
             if (target > m) then                    ! the cursor just after the text
                 if (c >= nc) then
                     call place(nout, nc)

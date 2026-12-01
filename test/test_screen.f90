@@ -15,6 +15,7 @@ program test_screen
     character(len=:), allocatable :: wide, smile
     logical :: ok
     integer :: i
+    type(mark_t), allocatable :: marks(:)
 
     ! ---- text, wrapping, controls
     call expect(5, 10, 'hello', 'hello', 1, 6, 'plain text')
@@ -265,6 +266,28 @@ program test_screen
     call check(s%row_text(1) == 'ma' .and. s%row_text(2) == 'in' .and. s%row == 3 .and. s%col == 1, &
                'the main screen reflows behind the alternate screen')
 
+    ! marks (a selection's ends) move with their characters
+    call s%init(5, 10, scrollback=100)
+    call s%feed('abcdefghijklmno'//CRLF//'xyz'//CRLF//'$ ')
+    marks = [mark_t(s%first_line_id() + 1, 2), mark_t(s%first_line_id() + 2, 3), mark_t(s%first_line_id() + 2, 8)]
+    call check(mark_char(marks(1)) == 'l' .and. mark_char(marks(2)) == 'z', 'marks: before')
+    call s%resize(5, 20, marks)
+    call check(mark_char(marks(1)) == 'l' .and. marks(1)%col == 12 .and. mark_char(marks(2)) == 'z', &
+               'marks: wider, joined')
+    call check(marks(3)%line == marks(2)%line .and. marks(3)%col == 8, 'marks: past the text, as far past it')
+    call s%resize(2, 4, marks)                     ! 'l' goes to the scrollback
+    call check(mark_char(marks(1)) == 'l' .and. marks(1)%col == 4 .and. mark_char(marks(2)) == 'z' .and. &
+               marks(1)%line <= s%first_line_id() + s%history_count() - 1, 'marks: narrower, into the scrollback')
+    call s%resize(5, 10, marks)
+    call check(mark_char(marks(1)) == 'l' .and. marks(1)%col == 2 .and. mark_char(marks(2)) == 'z' .and. &
+               marks(1)%line == s%first_line_id() + 1, 'marks: back where they were')
+    call s%resize(2, 10)                           ! abcdefghij, klmno to the scrollback
+    call s%feed(CSI//'?1049h'//'alt')
+    marks = [mark_t(s%last_line_id() - 1, 2), mark_t(s%first_line_id(), 3)]   ! the l on the alternate screen; the c
+    call s%resize(2, 30, marks)
+    call check(marks(1)%line == s%last_line_id() - 1 .and. marks(1)%col == 2, 'marks: the alternate screen is not reflowed')
+    call check(mark_char(marks(2)) == 'c' .and. marks(2)%col == 3, 'marks: the scrollback behind it is')
+
     ! ---- RIS
     call s%init(3, 10)
     call s%feed(CSI//'?1h'//CSI//'31mabc'//ESC//'c')
@@ -286,6 +309,17 @@ program test_screen
     call finish('test_screen')
 
 contains
+
+    !> The character at a mark.
+    function mark_char(m) result(ch)
+        type(mark_t), intent(in) :: m   !! the mark
+        character(len=1) :: ch
+        type(cell_t) :: line(s%cols)
+        logical :: found
+        call s%line_by_id(m%line, line, found)
+        ch = '?'
+        if (found) ch = achar(line(m%col)%ch)
+    end function mark_char
 
     !> Feed `bytes` to a rows x cols screen: check its text and the cursor,
     !> then check that feeding it split at every byte gives the same screen.
